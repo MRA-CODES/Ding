@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Ding</string>
+    <string name="widget_name">Ding Household Alerts (4x5)</string>
+    <string name="widget_description">Quickly send instant sound and voice alerts to household members on your Wi-Fi.</string>
+    <string name="service_channel_name">Household Alert Listener</string>
+    <string name="service_channel_desc">Keeps Ding connected to your household Wi-Fi for instant sound and voice alerts.</string>
+    <string name="alert_channel_name">Incoming Alerts</string>
+    <string name="alert_channel_desc">Notifications for incoming household alerts and voice clips.</string>
+</resources>

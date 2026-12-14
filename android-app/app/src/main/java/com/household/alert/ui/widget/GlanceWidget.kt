@@ -1,0 +1,800 @@
+package com.household.alert.ui.widget
+
+import android.content.Context
+import android.content.Intent
+import android.util.Base64
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.glance.ColorFilter
+import androidx.glance.GlanceId
+import androidx.glance.GlanceModifier
+import androidx.glance.Image
+import androidx.glance.ImageProvider
+import androidx.glance.action.ActionParameters
+import androidx.glance.action.actionParametersOf
+import androidx.glance.action.clickable
+import androidx.glance.appwidget.GlanceAppWidget
+import androidx.glance.appwidget.GlanceAppWidgetReceiver
+import androidx.glance.appwidget.action.ActionCallback
+import androidx.glance.appwidget.action.actionRunCallback
+import androidx.glance.appwidget.action.actionStartActivity
+import androidx.glance.appwidget.cornerRadius
+import androidx.glance.appwidget.lazy.LazyColumn
+import androidx.glance.appwidget.lazy.items
+import androidx.glance.appwidget.provideContent
+import androidx.glance.appwidget.updateAll
+import androidx.glance.background
+import androidx.glance.layout.Alignment
+import androidx.glance.layout.Box
+import androidx.glance.layout.Column
+import androidx.glance.layout.Row
+import androidx.glance.layout.Spacer
+import androidx.glance.layout.fillMaxSize
+import androidx.glance.layout.fillMaxWidth
+import androidx.glance.layout.height
+import androidx.glance.layout.padding
+import androidx.glance.layout.size
+import androidx.glance.layout.width
+import androidx.glance.text.FontWeight
+import androidx.glance.text.Text
+import androidx.glance.text.TextStyle
+import androidx.glance.unit.ColorProvider
+import com.household.alert.DingApplication
+import com.household.alert.MainActivity
+import com.household.alert.R
+import com.household.alert.audio.AudioPlaybackManager
+import com.household.alert.protocol.AudioFormat
+import com.household.alert.protocol.CustomAlert
+import com.household.alert.protocol.HistoryAlert
+import com.household.alert.protocol.PeerType
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.time.Duration
+import java.time.Instant
+import java.util.UUID
+
+/**
+ * 4x5 Apple Liquid Glass Jetpack Glance Home Screen Widget.
+ * Layout:
+ * 1. Top Bar: "Ding", House Name, Online Member Count Badge.
+ * 2. Middle Scrollable Member List (LazyColumn with defaultWeight):
+ *    - [Left] Live dot + Name (+ "YOU" badge for self)
+ *    - [Middle] Circular glass Mic button -> floating VoiceRecordOverlayActivity
+ *    - [Right] Split pill: Default Sound Alert ("Ding") | Expand Arrow (toggles Custom Alerts drawer below card)
+ * 3. Separate Bottom "Recent Alerts" Bar:
+ *    - Pinned outside LazyColumn so it never overlaps member controls
+ *    - Shows 1-2 latest alerts (Sender -> Alert Name, relative time) with 1-tap Replay
+ */
+class DingGlanceWidget : GlanceAppWidget() {
+
+    companion object {
+        val KEY_PEER_ID = ActionParameters.Key<String>("peer_id")
+        val KEY_PEER_ADDR = ActionParameters.Key<String>("peer_addr")
+        val KEY_PEER_PORT = ActionParameters.Key<Int>("peer_port")
+        val KEY_PEER_NAME = ActionParameters.Key<String>("peer_name")
+        val KEY_IS_SELF = ActionParameters.Key<Boolean>("is_self")
+        val KEY_ALERT_ID = ActionParameters.Key<String>("alert_id")
+        val KEY_CUSTOM_ALERT_ID = ActionParameters.Key<String>("custom_alert_id")
+        val KEY_CUSTOM_ALERT_NAME = ActionParameters.Key<String>("custom_alert_name")
+
+        suspend fun refreshAll(context: Context) {
+            runCatching { DingGlanceWidget().updateAll(context) }
+        }
+    }
+
+    override suspend fun provideGlance(context: Context, id: GlanceId) {
+        val app = context.applicationContext as DingApplication
+        val config = app.dataStore.loadConfig()
+        val history = app.dataStore.loadHistory()
+        val expandedPeerId = app.dataStore.getWidgetExpandedPeerId()
+        val livePeers = app.discoveryService.getDiscoveredPeersSnapshot().associateBy { it.peerId }
+
+        val members = buildList {
+            // Self card first so user can always self-test from widget
+            add(
+                WidgetPeerItem(
+                    peerId = config.selfPeer.peerId,
+                    peerName = config.selfPeer.peerName,
+                    peerType = PeerType.ANDROID,
+                    isOnline = true,
+                    isSelf = true,
+                    apiAddr = app.discoveryService.getLocalIpv4Address(),
+                    apiPort = config.selfPeer.apiPort
+                )
+            )
+            config.knownPeers.values.forEach { p ->
+                val live = livePeers[p.peerId]
+                add(
+                    WidgetPeerItem(
+                        peerId = p.peerId,
+                        peerName = p.peerName,
+                        peerType = p.peerType,
+                        isOnline = live != null,
+                        isSelf = false,
+                        apiAddr = live?.apiAddr ?: p.apiAddr,
+                        apiPort = live?.apiPort ?: p.apiPort
+                    )
+                )
+            }
+        }
+
+        // Combine user custom alerts + built-in presets (Dinner Ready, Come Here, Urgent)
+        val userAlertItems = config.customAlerts.values.map {
+            WidgetCustomAlertItem(id = it.id, name = it.name)
+        }
+        val userNames = userAlertItems.map { it.name.lowercase() }.toSet()
+        val presetItems = AudioPlaybackManager.BUILT_IN_PRESETS
+            .filter { it.name.lowercase() !in userNames }
+            .map { WidgetCustomAlertItem(id = it.id, name = it.name) }
+        val customAlertList = userAlertItems + presetItems
+
+        provideContent {
+            WidgetContent(
+                context = context,
+                houseName = config.house?.houseName,
+                members = members,
+                expandedPeerId = expandedPeerId,
+                customAlerts = customAlertList,
+                recentAlerts = history.take(2)
+            )
+        }
+    }
+}
+
+private data class WidgetPeerItem(
+    val peerId: String,
+    val peerName: String,
+    val peerType: PeerType,
+    val isOnline: Boolean,
+    val isSelf: Boolean,
+    val apiAddr: String,
+    val apiPort: Int
+)
+
+private data class WidgetCustomAlertItem(
+    val id: String,
+    val name: String
+)
+
+@Composable
+private fun WidgetContent(
+    context: Context,
+    houseName: String?,
+    members: List<WidgetPeerItem>,
+    expandedPeerId: String?,
+    customAlerts: List<WidgetCustomAlertItem>,
+    recentAlerts: List<HistoryAlert>
+) {
+    val openAppIntent = Intent(context, MainActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+    }
+    val onlineCount = members.count { it.isOnline }
+
+    Column(
+        modifier = GlanceModifier
+            .fillMaxSize()
+            .cornerRadius(24.dp)
+            .background(ColorProvider(Color(0xEB0B0E14)))
+            .padding(12.dp)
+    ) {
+        // Specular top-edge liquid glass highlight
+        Box(
+            modifier = GlanceModifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(ColorProvider(Color(0x40FFFFFF)))
+        ) {}
+
+        Spacer(GlanceModifier.height(6.dp))
+
+        // 1. TOP BAR: Ding + House Name + Online Member Count Badge
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = GlanceModifier
+                .fillMaxWidth()
+                .cornerRadius(16.dp)
+                .background(ColorProvider(Color(0x16FFFFFF)))
+                .clickable(actionStartActivity(openAppIntent))
+                .padding(horizontal = 12.dp, vertical = 9.dp)
+        ) {
+            Column(modifier = GlanceModifier.defaultWeight()) {
+                Text(
+                    text = "Ding",
+                    style = TextStyle(
+                        color = ColorProvider(Color.White),
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                )
+                Text(
+                    text = if (houseName.isNullOrBlank()) "Tap to set up house" else houseName,
+                    style = TextStyle(
+                        color = ColorProvider(Color(0xB8FFFFFF)),
+                        fontSize = 11.sp
+                    ),
+                    maxLines = 1
+                )
+            }
+
+            // Online badge pill
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = GlanceModifier
+                    .cornerRadius(999.dp)
+                    .background(ColorProvider(Color(0x24FFFFFF)))
+                    .padding(horizontal = 9.dp, vertical = 4.dp)
+            ) {
+                Box(
+                    modifier = GlanceModifier
+                        .size(7.dp)
+                        .cornerRadius(999.dp)
+                        .background(
+                            ColorProvider(
+                                if (houseName.isNullOrBlank()) Color(0xFF8E8E93) else Color(0xFF30D158)
+                            )
+                        )
+                ) {}
+                Spacer(GlanceModifier.width(5.dp))
+                Text(
+                    text = if (houseName.isNullOrBlank()) "Setup" else "$onlineCount/${members.size} online",
+                    style = TextStyle(
+                        color = ColorProvider(Color.White),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                )
+            }
+        }
+
+        Spacer(GlanceModifier.height(8.dp))
+
+        // 2. MIDDLE SCROLLABLE MEMBER LIST (Dedicated space via defaultWeight)
+        if (houseName.isNullOrBlank()) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = GlanceModifier
+                    .fillMaxWidth()
+                    .defaultWeight()
+                    .cornerRadius(18.dp)
+                    .background(ColorProvider(Color(0x12FFFFFF)))
+                    .clickable(actionStartActivity(openAppIntent))
+                    .padding(16.dp)
+            ) {
+                Text(
+                    text = "Tap to create or join a household on Wi-Fi",
+                    style = TextStyle(
+                        color = ColorProvider(Color(0xD6FFFFFF)),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                )
+            }
+        } else {
+            LazyColumn(
+                modifier = GlanceModifier
+                    .fillMaxWidth()
+                    .defaultWeight()
+            ) {
+                items(members, itemId = { it.peerId.hashCode().toLong() }) { peer ->
+                    Column(modifier = GlanceModifier.fillMaxWidth()) {
+                        WidgetMemberCard(
+                            context = context,
+                            peer = peer,
+                            isExpanded = expandedPeerId == peer.peerId,
+                            customAlerts = customAlerts
+                        )
+                        Spacer(GlanceModifier.height(7.dp))
+                    }
+                }
+            }
+        }
+
+        Spacer(GlanceModifier.height(8.dp))
+
+        // 3. SEPARATE BOTTOM "RECENT ALERTS" BAR (Completely outside LazyColumn)
+        WidgetRecentAlertsBar(recentAlerts = recentAlerts)
+    }
+}
+
+@Composable
+private fun WidgetMemberCard(
+    context: Context,
+    peer: WidgetPeerItem,
+    isExpanded: Boolean,
+    customAlerts: List<WidgetCustomAlertItem>
+) {
+    val overlayIntent = Intent(context, VoiceRecordOverlayActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        putExtra("target_peer_id", peer.peerId)
+        putExtra("target_peer_name", peer.peerName)
+        putExtra("target_peer_addr", peer.apiAddr)
+        putExtra("target_peer_port", peer.apiPort)
+        putExtra("is_self", peer.isSelf)
+    }
+
+    Column(
+        modifier = GlanceModifier
+            .fillMaxWidth()
+            .cornerRadius(16.dp)
+            .background(ColorProvider(Color(0x18FFFFFF)))
+            .padding(horizontal = 10.dp, vertical = 8.dp)
+    ) {
+        // Main One-Line Card Row: [Status + Name] [Mic] [Split Ding | Arrow]
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = GlanceModifier.fillMaxWidth()
+        ) {
+            // Left: Live status dot + Member Name + YOU badge
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = GlanceModifier.defaultWeight()
+            ) {
+                Box(
+                    modifier = GlanceModifier
+                        .size(8.dp)
+                        .cornerRadius(999.dp)
+                        .background(
+                            ColorProvider(
+                                if (peer.isOnline) Color(0xFF30D158) else Color(0xFF8E8E93)
+                            )
+                        )
+                ) {}
+                Spacer(GlanceModifier.width(7.dp))
+                Column(modifier = GlanceModifier.defaultWeight()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = peer.peerName,
+                            style = TextStyle(
+                                color = ColorProvider(Color.White),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            maxLines = 1
+                        )
+                        if (peer.isSelf) {
+                            Spacer(GlanceModifier.width(5.dp))
+                            Box(
+                                modifier = GlanceModifier
+                                    .cornerRadius(999.dp)
+                                    .background(ColorProvider(Color(0xCC0A84FF)))
+                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                            ) {
+                                Text(
+                                    text = "YOU",
+                                    style = TextStyle(
+                                        color = ColorProvider(Color.White),
+                                        fontSize = 8.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(GlanceModifier.width(6.dp))
+
+            // Middle: Circular Glass Mic Button -> VoiceRecordOverlayActivity
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = GlanceModifier
+                    .size(32.dp)
+                    .cornerRadius(999.dp)
+                    .background(ColorProvider(Color(0x28FFFFFF)))
+                    .clickable(actionStartActivity(overlayIntent))
+            ) {
+                Image(
+                    provider = ImageProvider(R.drawable.ic_mic),
+                    contentDescription = "Record voice note",
+                    colorFilter = ColorFilter.tint(ColorProvider(Color.White)),
+                    modifier = GlanceModifier.size(16.dp)
+                )
+            }
+
+            Spacer(GlanceModifier.width(6.dp))
+
+            // Right: Split Pill [ Default Ding | Expand Arrow ]
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = GlanceModifier
+                    .cornerRadius(999.dp)
+                    .background(ColorProvider(Color(0xFF0A84FF)))
+            ) {
+                // Left half: Default Sound Alert
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = GlanceModifier
+                        .clickable(
+                            actionRunCallback<SendDefaultAlertAction>(
+                                actionParametersOf(
+                                    DingGlanceWidget.KEY_PEER_ID to peer.peerId,
+                                    DingGlanceWidget.KEY_PEER_ADDR to peer.apiAddr,
+                                    DingGlanceWidget.KEY_PEER_PORT to peer.apiPort,
+                                    DingGlanceWidget.KEY_PEER_NAME to peer.peerName,
+                                    DingGlanceWidget.KEY_IS_SELF to peer.isSelf
+                                )
+                            )
+                        )
+                        .padding(start = 9.dp, end = 6.dp, top = 6.dp, bottom = 6.dp)
+                ) {
+                    Image(
+                        provider = ImageProvider(R.drawable.ic_bell_active),
+                        contentDescription = "Send default ding",
+                        colorFilter = ColorFilter.tint(ColorProvider(Color.White)),
+                        modifier = GlanceModifier.size(13.dp)
+                    )
+                    Spacer(GlanceModifier.width(4.dp))
+                    Text(
+                        text = if (peer.isSelf) "Test" else "Ding",
+                        style = TextStyle(
+                            color = ColorProvider(Color.White),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    )
+                }
+
+                // Hairline divider
+                Box(
+                    modifier = GlanceModifier
+                        .width(1.dp)
+                        .height(16.dp)
+                        .background(ColorProvider(Color(0x45FFFFFF)))
+                ) {}
+
+                // Right half: Custom Alerts Drawer Toggle
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = GlanceModifier
+                        .clickable(
+                            actionRunCallback<ToggleMemberAlertsAction>(
+                                actionParametersOf(DingGlanceWidget.KEY_PEER_ID to peer.peerId)
+                            )
+                        )
+                        .padding(start = 5.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)
+                ) {
+                    Image(
+                        provider = ImageProvider(
+                            if (isExpanded) R.drawable.ic_arrow_up else R.drawable.ic_arrow_down
+                        ),
+                        contentDescription = "Toggle custom alerts",
+                        colorFilter = ColorFilter.tint(ColorProvider(Color.White)),
+                        modifier = GlanceModifier.size(15.dp)
+                    )
+                }
+            }
+        }
+
+        // Expandable Custom Sound/Voice Alerts Drawer directly below this member's card
+        if (isExpanded && customAlerts.isNotEmpty()) {
+            Spacer(GlanceModifier.height(7.dp))
+            Box(
+                modifier = GlanceModifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(ColorProvider(Color(0x22FFFFFF)))
+            ) {}
+            Spacer(GlanceModifier.height(6.dp))
+
+            Column(modifier = GlanceModifier.fillMaxWidth()) {
+                customAlerts.take(5).forEach { alert ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = GlanceModifier
+                            .fillMaxWidth()
+                            .cornerRadius(10.dp)
+                            .background(ColorProvider(Color(0x16FFFFFF)))
+                            .clickable(
+                                actionRunCallback<SendCustomAlertAction>(
+                                    actionParametersOf(
+                                        DingGlanceWidget.KEY_PEER_ID to peer.peerId,
+                                        DingGlanceWidget.KEY_PEER_ADDR to peer.apiAddr,
+                                        DingGlanceWidget.KEY_PEER_PORT to peer.apiPort,
+                                        DingGlanceWidget.KEY_PEER_NAME to peer.peerName,
+                                        DingGlanceWidget.KEY_IS_SELF to peer.isSelf,
+                                        DingGlanceWidget.KEY_CUSTOM_ALERT_ID to alert.id,
+                                        DingGlanceWidget.KEY_CUSTOM_ALERT_NAME to alert.name
+                                    )
+                                )
+                            )
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Image(
+                            provider = ImageProvider(R.drawable.ic_bell_active),
+                            contentDescription = null,
+                            colorFilter = ColorFilter.tint(ColorProvider(Color(0xFF52ACFF))),
+                            modifier = GlanceModifier.size(12.dp)
+                        )
+                        Spacer(GlanceModifier.width(7.dp))
+                        Text(
+                            text = alert.name,
+                            style = TextStyle(
+                                color = ColorProvider(Color.White),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium
+                            ),
+                            modifier = GlanceModifier.defaultWeight(),
+                            maxLines = 1
+                        )
+                        Text(
+                            text = "Send",
+                            style = TextStyle(
+                                color = ColorProvider(Color(0xFF52ACFF)),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        )
+                    }
+                    Spacer(GlanceModifier.height(4.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WidgetRecentAlertsBar(recentAlerts: List<HistoryAlert>) {
+    Column(
+        modifier = GlanceModifier
+            .fillMaxWidth()
+            .cornerRadius(16.dp)
+            .background(ColorProvider(Color(0x16FFFFFF)))
+            .padding(horizontal = 10.dp, vertical = 7.dp)
+    ) {
+        if (recentAlerts.isEmpty()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = GlanceModifier.fillMaxWidth()
+            ) {
+                Image(
+                    provider = ImageProvider(R.drawable.ic_bell_active),
+                    contentDescription = null,
+                    colorFilter = ColorFilter.tint(ColorProvider(Color(0x70FFFFFF))),
+                    modifier = GlanceModifier.size(12.dp)
+                )
+                Spacer(GlanceModifier.width(6.dp))
+                Text(
+                    text = "Recent Alerts • None yet",
+                    style = TextStyle(
+                        color = ColorProvider(Color(0x88FFFFFF)),
+                        fontSize = 11.sp
+                    )
+                )
+            }
+        } else {
+            recentAlerts.forEachIndexed { idx, alert ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = GlanceModifier.fillMaxWidth()
+                ) {
+                    Box(
+                        modifier = GlanceModifier
+                            .size(6.dp)
+                            .cornerRadius(999.dp)
+                            .background(
+                                ColorProvider(
+                                    if (alert.type == "voice") Color(0xFFBF5AF2) else Color(0xFF30D158)
+                                )
+                            )
+                    ) {}
+                    Spacer(GlanceModifier.width(6.dp))
+                    Text(
+                        text = "${alert.senderName} → ${alert.label}",
+                        style = TextStyle(
+                            color = ColorProvider(Color(0xECFFFFFF)),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium
+                        ),
+                        modifier = GlanceModifier.defaultWeight(),
+                        maxLines = 1
+                    )
+                    Spacer(GlanceModifier.width(6.dp))
+                    Text(
+                        text = formatRelativeTime(alert.timestamp),
+                        style = TextStyle(
+                            color = ColorProvider(Color(0x88FFFFFF)),
+                            fontSize = 10.sp
+                        )
+                    )
+                    Spacer(GlanceModifier.width(6.dp))
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = GlanceModifier
+                            .size(22.dp)
+                            .cornerRadius(999.dp)
+                            .background(ColorProvider(Color(0x28FFFFFF)))
+                            .clickable(
+                                actionRunCallback<ReplayAlertAction>(
+                                    actionParametersOf(DingGlanceWidget.KEY_ALERT_ID to alert.id)
+                                )
+                            )
+                    ) {
+                        Image(
+                            provider = ImageProvider(R.drawable.ic_replay),
+                            contentDescription = "Replay alert",
+                            colorFilter = ColorFilter.tint(ColorProvider(Color(0xFF52ACFF))),
+                            modifier = GlanceModifier.size(12.dp)
+                        )
+                    }
+                }
+                if (idx == 0 && recentAlerts.size > 1) {
+                    Spacer(GlanceModifier.height(4.dp))
+                }
+            }
+        }
+    }
+}
+
+private fun formatRelativeTime(isoTimestamp: String): String {
+    val parsed = runCatching { Instant.parse(isoTimestamp) }.getOrNull() ?: return "now"
+    val mins = Duration.between(parsed, Instant.now()).toMinutes().coerceAtLeast(0)
+    return when {
+        mins < 1 -> "now"
+        mins < 60 -> "${mins}m"
+        mins < 1440 -> "${mins / 60}h"
+        else -> "${mins / 1440}d"
+    }
+}
+
+class ToggleMemberAlertsAction : ActionCallback {
+    override suspend fun onAction(
+        context: Context,
+        glanceId: GlanceId,
+        parameters: ActionParameters
+    ) {
+        val peerId = parameters[DingGlanceWidget.KEY_PEER_ID] ?: return
+        val app = context.applicationContext as DingApplication
+        app.dataStore.toggleWidgetExpandedPeerId(peerId)
+        DingGlanceWidget.refreshAll(context)
+    }
+}
+
+class SendDefaultAlertAction : ActionCallback {
+    override suspend fun onAction(
+        context: Context,
+        glanceId: GlanceId,
+        parameters: ActionParameters
+    ) {
+        val peerId = parameters[DingGlanceWidget.KEY_PEER_ID] ?: return
+        val peerAddr = parameters[DingGlanceWidget.KEY_PEER_ADDR].orEmpty()
+        val peerPort = parameters[DingGlanceWidget.KEY_PEER_PORT] ?: 8080
+        val peerName = parameters[DingGlanceWidget.KEY_PEER_NAME] ?: "Member"
+        val isSelf = parameters[DingGlanceWidget.KEY_IS_SELF] ?: false
+
+        val app = context.applicationContext as DingApplication
+        val cfg = app.dataStore.loadConfig()
+
+        if (isSelf) {
+            app.audioPlayback.playDefaultDing(cfg.settings.volume)
+            app.dataStore.appendHistory(
+                HistoryAlert(
+                    id = UUID.randomUUID().toString(),
+                    senderId = cfg.selfPeer.peerId,
+                    senderName = "${cfg.selfPeer.peerName} (Self)",
+                    type = "sound",
+                    label = "Default Ding"
+                )
+            )
+            DingGlanceWidget.refreshAll(context)
+            return
+        }
+
+        val result = app.peerClient.sendDefaultAlert(
+            targetPeerId = peerId,
+            targetAddr = peerAddr,
+            targetPort = peerPort,
+            senderId = cfg.selfPeer.peerId,
+            senderName = cfg.selfPeer.peerName
+        )
+        if (result.isSuccess) {
+            app.dataStore.appendHistory(
+                HistoryAlert(
+                    id = UUID.randomUUID().toString(),
+                    senderId = cfg.selfPeer.peerId,
+                    senderName = "To $peerName",
+                    type = "sound",
+                    label = "Default Ding"
+                )
+            )
+            DingGlanceWidget.refreshAll(context)
+        }
+    }
+}
+
+class SendCustomAlertAction : ActionCallback {
+    override suspend fun onAction(
+        context: Context,
+        glanceId: GlanceId,
+        parameters: ActionParameters
+    ) {
+        val peerId = parameters[DingGlanceWidget.KEY_PEER_ID] ?: return
+        val peerAddr = parameters[DingGlanceWidget.KEY_PEER_ADDR].orEmpty()
+        val peerPort = parameters[DingGlanceWidget.KEY_PEER_PORT] ?: 8080
+        val peerName = parameters[DingGlanceWidget.KEY_PEER_NAME] ?: "Member"
+        val isSelf = parameters[DingGlanceWidget.KEY_IS_SELF] ?: false
+        val alertId = parameters[DingGlanceWidget.KEY_CUSTOM_ALERT_ID] ?: return
+
+        val app = context.applicationContext as DingApplication
+        val cfg = app.dataStore.loadConfig()
+        val alert = cfg.customAlerts[alertId]
+            ?: AudioPlaybackManager.BUILT_IN_PRESETS.firstOrNull { it.id == alertId }?.let { preset ->
+                CustomAlert(
+                    id = preset.id,
+                    name = preset.name,
+                    audioData = preset.wavBytes(),
+                    format = AudioFormat.WAV,
+                    createdBy = cfg.selfPeer.peerId
+                )
+            }
+            ?: return
+
+        if (isSelf) {
+            app.audioPlayback.playAudioBytes(alert.audioData, alert.format.name.lowercase(), cfg.settings.volume)
+            app.dataStore.appendHistory(
+                HistoryAlert(
+                    id = UUID.randomUUID().toString(),
+                    senderId = cfg.selfPeer.peerId,
+                    senderName = "${cfg.selfPeer.peerName} (Self)",
+                    type = "sound",
+                    label = alert.name,
+                    audioData = Base64.encodeToString(alert.audioData, Base64.NO_WRAP)
+                )
+            )
+            DingGlanceWidget.refreshAll(context)
+            return
+        }
+
+        val result = app.peerClient.sendCustomAlert(
+            targetPeerId = peerId,
+            targetAddr = peerAddr,
+            targetPort = peerPort,
+            senderId = cfg.selfPeer.peerId,
+            senderName = cfg.selfPeer.peerName,
+            alert = alert
+        )
+        if (result.isSuccess) {
+            app.dataStore.appendHistory(
+                HistoryAlert(
+                    id = UUID.randomUUID().toString(),
+                    senderId = cfg.selfPeer.peerId,
+                    senderName = "To $peerName",
+                    type = "sound",
+                    label = alert.name,
+                    audioData = Base64.encodeToString(alert.audioData, Base64.NO_WRAP)
+                )
+            )
+            DingGlanceWidget.refreshAll(context)
+        }
+    }
+}
+
+class ReplayAlertAction : ActionCallback {
+    override suspend fun onAction(
+        context: Context,
+        glanceId: GlanceId,
+        parameters: ActionParameters
+    ) {
+        val alertId = parameters[DingGlanceWidget.KEY_ALERT_ID] ?: return
+        val app = context.applicationContext as DingApplication
+        val cfg = app.dataStore.loadConfig()
+        val item = app.dataStore.loadHistory().firstOrNull { it.id == alertId } ?: return
+        withContext(Dispatchers.IO) {
+            val b64 = item.audioData
+            if (!b64.isNullOrBlank()) {
+                val bytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
+                if (bytes != null && bytes.isNotEmpty()) {
+                    app.audioPlayback.playAudioBytes(bytes, "wav", cfg.settings.volume)
+                    return@withContext
+                }
+            }
+            app.audioPlayback.playDefaultDing(cfg.settings.volume)
+        }
+    }
+}
+
+class DingGlanceWidgetReceiver : GlanceAppWidgetReceiver() {
+    override val glanceAppWidget: GlanceAppWidget = DingGlanceWidget()
+}

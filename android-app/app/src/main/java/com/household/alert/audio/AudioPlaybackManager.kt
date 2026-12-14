@@ -1,0 +1,248 @@
+package com.household.alert.audio
+
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
+import android.media.MediaPlayer
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.PI
+import kotlin.math.exp
+import kotlin.math.sin
+
+/**
+ * Instant zero-click audio playback for incoming alerts and voice clips.
+ * Voice clips are played directly from memory / ephemeral cache and immediately purged.
+ */
+class AudioPlaybackManager(private val context: Context) {
+
+    suspend fun playDefaultDing(volume: Float = 0.85f) {
+        val wavBytes = generateDingWav()
+        playWavOrMediaBytes(wavBytes, "wav", volume)
+    }
+
+    suspend fun playAudioBytes(bytes: ByteArray, format: String = "wav", volume: Float = 0.85f) {
+        if (bytes.isEmpty()) {
+            playDefaultDing(volume)
+            return
+        }
+        playWavOrMediaBytes(bytes, format, volume)
+    }
+
+    private suspend fun playWavOrMediaBytes(bytes: ByteArray, format: String, volume: Float) =
+        withContext(Dispatchers.IO) {
+            val clampedVol = volume.coerceIn(0f, 1f)
+            if (format.equals("wav", ignoreCase = true) && isStandardPcmWav(bytes)) {
+                playPcmWavDirect(bytes, clampedVol)
+            } else {
+                playViaMediaPlayer(bytes, format, clampedVol)
+            }
+        }
+
+    private fun isStandardPcmWav(bytes: ByteArray): Boolean {
+        if (bytes.size < 44) return false
+        return bytes[0] == 'R'.code.toByte() &&
+            bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() &&
+            bytes[3] == 'F'.code.toByte() &&
+            bytes[20].toInt() == 1 && bytes[21].toInt() == 0 // PCM = 1
+    }
+
+    private fun playPcmWavDirect(wavBytes: ByteArray, volume: Float) {
+        val header = ByteBuffer.wrap(wavBytes, 0, 44).order(ByteOrder.LITTLE_ENDIAN)
+        val channels = header.getShort(22).toInt()
+        val sampleRate = header.getInt(24)
+        val bitsPerSample = header.getShort(34).toInt()
+
+        // Find "data" chunk offset safely
+        var dataOffset = 12
+        var dataSize = 0
+        while (dataOffset + 8 <= wavBytes.size) {
+            val chunkId = String(wavBytes, dataOffset, 4, Charsets.US_ASCII)
+            val chunkLen = ByteBuffer.wrap(wavBytes, dataOffset + 4, 4)
+                .order(ByteOrder.LITTLE_ENDIAN).int
+            if (chunkId == "data") {
+                dataOffset += 8
+                dataSize = minOf(chunkLen, wavBytes.size - dataOffset)
+                break
+            }
+            dataOffset += 8 + chunkLen
+        }
+        if (dataSize <= 0) return
+
+        val channelMask = if (channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
+        val encoding = if (bitsPerSample == 8) AudioFormat.ENCODING_PCM_8BIT else AudioFormat.ENCODING_PCM_16BIT
+
+        val minBuf = AudioTrack.getMinBufferSize(sampleRate, channelMask, encoding).coerceAtLeast(4096)
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_EVENT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(channelMask)
+                    .setEncoding(encoding)
+                    .build()
+            )
+            .setBufferSizeInBytes(maxOf(minBuf, dataSize))
+            .setTransferMode(AudioTrack.MODE_STATIC)
+            .build()
+
+        try {
+            track.write(wavBytes, dataOffset, dataSize)
+            track.setVolume(volume)
+            track.play()
+            val durationMs = ((dataSize.toLong() * 1000L) /
+                (sampleRate * channels * (bitsPerSample / 8).coerceAtLeast(1))).coerceIn(50L, 15_000L)
+            Thread.sleep(durationMs + 40L)
+        } finally {
+            runCatching { track.stop() }
+            runCatching { track.release() }
+        }
+    }
+
+    private fun playViaMediaPlayer(bytes: ByteArray, format: String, volume: Float) {
+        val ext = format.lowercase().ifBlank { "wav" }
+        val tempFile = File.createTempFile("ding_ephemeral_", ".$ext", context.cacheDir)
+        val player = MediaPlayer()
+        try {
+            tempFile.writeBytes(bytes)
+            player.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_EVENT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .setLegacyStreamType(AudioManager.STREAM_NOTIFICATION)
+                    .build()
+            )
+            player.setDataSource(tempFile.absolutePath)
+            player.prepare()
+            player.setVolume(volume, volume)
+            val lock = Object()
+            player.setOnCompletionListener {
+                synchronized(lock) { lock.notifyAll() }
+            }
+            player.setOnErrorListener { _, _, _ ->
+                synchronized(lock) { lock.notifyAll() }
+                true
+            }
+            player.start()
+            synchronized(lock) { lock.wait(15_000L) }
+        } finally {
+            runCatching { player.release() }
+            runCatching { tempFile.delete() }
+        }
+    }
+
+    data class BuiltInPreset(
+        val id: String,
+        val name: String,
+        val subtitle: String,
+        val wavBytes: () -> ByteArray
+    )
+
+    companion object {
+        val BUILT_IN_PRESETS: List<BuiltInPreset> = listOf(
+            BuiltInPreset(
+                id = "preset_dinner_ready",
+                name = "Dinner Ready",
+                subtitle = "Warm ascending chime",
+                wavBytes = { generateChordSequenceWav(doubleArrayOf(523.25, 659.25, 783.99), 0.22) }
+            ),
+            BuiltInPreset(
+                id = "preset_come_here",
+                name = "Come Here",
+                subtitle = "Double friendly ding",
+                wavBytes = { generateChordSequenceWav(doubleArrayOf(880.0, 1046.5), 0.26) }
+            ),
+            BuiltInPreset(
+                id = "preset_urgent",
+                name = "Urgent",
+                subtitle = "Triple attention pulse",
+                wavBytes = { generateChordSequenceWav(doubleArrayOf(1174.66, 987.77, 1174.66), 0.18) }
+            )
+        )
+
+        fun generateChordSequenceWav(notesHz: DoubleArray, noteDurationSec: Double): ByteArray {
+            val sampleRate = 48000
+            val samplesPerNote = (sampleRate * noteDurationSec).toInt()
+            val totalSamples = samplesPerNote * notesHz.size
+            val pcmBytes = ByteArray(totalSamples * 2)
+            val buf = ByteBuffer.wrap(pcmBytes).order(ByteOrder.LITTLE_ENDIAN)
+
+            for (nIdx in notesHz.indices) {
+                val freq = notesHz[nIdx]
+                for (i in 0 until samplesPerNote) {
+                    val t = i.toDouble() / sampleRate
+                    val env = exp(-t * 5.2) * (1.0 - exp(-t * 120.0))
+                    val sample = (sin(2.0 * PI * freq * t) + 0.35 * sin(2.0 * PI * (freq * 1.5) * t)) * env * 0.32
+                    val s16 = (sample * Short.MAX_VALUE).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                    buf.putShort(s16)
+                }
+            }
+            return wrapPcmAsWav(pcmBytes, sampleRate, 1, 16)
+        }
+
+        /**
+         * Matches `windows-widget/src/audio/mod.rs::generate_ding_wav`:
+         * 48kHz, 16-bit mono, 0.8s decaying harmonic chime (880Hz + 1320Hz).
+         */
+        fun generateDingWav(): ByteArray {
+            val sampleRate = 48000
+            val durationSec = 0.8f
+            val totalSamples = (sampleRate * durationSec).toInt()
+            val pcmBytes = ByteArray(totalSamples * 2)
+            val buf = ByteBuffer.wrap(pcmBytes).order(ByteOrder.LITTLE_ENDIAN)
+
+            val freq1 = 880.0
+            val freq2 = 1320.0
+            for (i in 0 until totalSamples) {
+                val t = i.toDouble() / sampleRate
+                val envelope = exp(-t * 4.0)
+                val sample = (sin(2.0 * PI * freq1 * t) + 0.5 * sin(2.0 * PI * freq2 * t)) * envelope * 0.3
+                val s16 = (sample * Short.MAX_VALUE).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                buf.putShort(s16)
+            }
+            return wrapPcmAsWav(pcmBytes, sampleRate, 1, 16)
+        }
+
+        fun wrapPcmAsWav(
+            pcmData: ByteArray,
+            sampleRate: Int = 48000,
+            channels: Int = 1,
+            bitsPerSample: Int = 16
+        ): ByteArray {
+            val out = ByteArrayOutputStream(44 + pcmData.size)
+            val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+            val byteRate = sampleRate * channels * (bitsPerSample / 8)
+            val blockAlign = channels * (bitsPerSample / 8)
+
+            header.put("RIFF".toByteArray(Charsets.US_ASCII))
+            header.putInt(36 + pcmData.size)
+            header.put("WAVE".toByteArray(Charsets.US_ASCII))
+            header.put("fmt ".toByteArray(Charsets.US_ASCII))
+            header.putInt(16) // PCM fmt chunk size
+            header.putShort(1) // PCM format
+            header.putShort(channels.toShort())
+            header.putInt(sampleRate)
+            header.putInt(byteRate)
+            header.putShort(blockAlign.toShort())
+            header.putShort(bitsPerSample.toShort())
+            header.put("data".toByteArray(Charsets.US_ASCII))
+            header.putInt(pcmData.size)
+
+            out.write(header.array())
+            out.write(pcmData)
+            return out.toByteArray()
+        }
+    }
+}

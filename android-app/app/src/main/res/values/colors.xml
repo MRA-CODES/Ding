@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="glass_bg_dark">#0B0E14</color>
+    <color name="accent_blue">#0A84FF</color>
+    <color name="accent_green">#30D158</color>
+    <color name="accent_red">#FF453A</color>
+    <color name="accent_purple">#BF5AF2</color>
+    <color name="accent_amber">#FF9F0A</color>
+    <color name="widget_surface">#E00B0E14</color>
+</resources>
