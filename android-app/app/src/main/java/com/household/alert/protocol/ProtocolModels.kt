@@ -223,6 +223,7 @@ sealed class WsMessage {
         val format: AudioFormat = AudioFormat.WAV,
         @SerialName("sender_id") val senderId: String,
         @SerialName("sender_name") val senderName: String,
+        @SerialName("house_id") val houseId: String? = null,
         val timestamp: String = Instant.now().toString(),
         val nonce: String
     ) : WsMessage() {
@@ -245,6 +246,7 @@ sealed class WsMessage {
         @SerialName("duration_ms") val durationMs: Int = 0,
         @SerialName("sender_id") val senderId: String,
         @SerialName("sender_name") val senderName: String,
+        @SerialName("house_id") val houseId: String? = null,
         val timestamp: String = Instant.now().toString(),
         val nonce: String
     ) : WsMessage() {
@@ -312,10 +314,12 @@ data class UserSettings(
     @SerialName("startup_minimized") val startupMinimized: Boolean = false,
     val theme: ThemeMode = ThemeMode.DARK,
     val language: String = "en",
-    @SerialName("glass_blur") val glassBlur: Float = 0.78f,
-    @SerialName("glass_transparency") val glassTransparency: Float = 0.72f,
+    @SerialName("glass_blur") val glassBlur: Float = 0.65f,
+    @SerialName("glass_transparency") val glassTransparency: Float = 0.52f,
     @SerialName("accent_tint") val accentTint: String = "blue",
-    val muted: Boolean = false
+    val muted: Boolean = false,
+    @SerialName("widget_compact") val widgetCompact: Boolean = false,
+    @SerialName("show_offline_members") val showOfflineMembers: Boolean = true
 )
 
 @Serializable

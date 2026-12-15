@@ -297,18 +297,30 @@ impl MessageHandler {
 
     pub async fn handle_incoming_ws_message(&self, msg: WsMessage) {
         let cfg = self.config.load().unwrap_or_default();
+        let Some(house) = &cfg.house else {
+            return;
+        };
         let volume = cfg.settings.volume;
         let should_play = cfg.settings.auto_play && !cfg.settings.muted && volume > 0.0;
         match msg {
             WsMessage::Alert {
-                alert_id,
+                alert_id: _,
                 alert_name,
                 audio_data,
                 sender_id,
                 sender_name,
+                house_id,
                 timestamp,
                 ..
             } => {
+                if house_id.map_or(false, |hid| hid != house.house_id) {
+                    warn!("Ignoring alert from different house {:?}", house_id);
+                    return;
+                }
+                if sender_id != cfg.self_peer.peer_id && !cfg.known_peers.contains_key(&sender_id) {
+                    warn!("Ignoring alert from unknown/non-member peer {}", sender_id);
+                    return;
+                }
                 if should_play {
                     if audio_data.is_empty() {
                         if let Err(e) = self.audio.play_default(volume).await {
@@ -322,7 +334,7 @@ impl MessageHandler {
                     }
                 }
                 self.emit_incoming_alert(HistoryAlert {
-                    id: if alert_id.is_empty() { Uuid::new_v4().to_string() } else { alert_id },
+                    id: Uuid::new_v4().to_string(),
                     sender_id: sender_id.to_string(),
                     sender_name,
                     r#type: "sound".to_string(),
@@ -336,13 +348,22 @@ impl MessageHandler {
                 });
             }
             WsMessage::VoiceClip {
-                clip_id,
+                clip_id: _,
                 audio_data,
                 sender_id,
                 sender_name,
+                house_id,
                 timestamp,
                 ..
             } => {
+                if house_id.map_or(false, |hid| hid != house.house_id) {
+                    warn!("Ignoring voice clip from different house {:?}", house_id);
+                    return;
+                }
+                if sender_id != cfg.self_peer.peer_id && !cfg.known_peers.contains_key(&sender_id) {
+                    warn!("Ignoring voice clip from unknown/non-member peer {}", sender_id);
+                    return;
+                }
                 let b64 = general_purpose::STANDARD.encode(&audio_data);
                 if should_play {
                     if let Err(e) = self.audio.play_base64(b64.clone(), volume).await {
@@ -350,7 +371,7 @@ impl MessageHandler {
                     }
                 }
                 self.emit_incoming_alert(HistoryAlert {
-                    id: clip_id,
+                    id: Uuid::new_v4().to_string(),
                     sender_id: sender_id.to_string(),
                     sender_name,
                     r#type: "voice".to_string(),
@@ -405,12 +426,21 @@ impl MessageHandler {
     
     pub async fn handle_peer_left(&self, peer_id: Uuid) {
         self.peers.lock().unwrap().remove(&peer_id);
+        self.peer_addrs.lock().unwrap().remove(&peer_id);
+        if let Ok(mut cfg) = self.config.load() {
+            if cfg.known_peers.remove(&peer_id).is_some() {
+                let _ = self.config.save(&cfg);
+            }
+        }
+        if let Some(app) = self.app_handle.lock().unwrap().as_ref() {
+            let _ = app.emit("peer-left", peer_id.to_string());
+        }
         self.broadcast(WsMessage::PeerLeft { peer_id }).await;
     }
     
     pub async fn send_voice_clip(&self, target_peer_id: String, audio_data: String) -> Result<()> {
         let target_id = Uuid::parse_str(&target_peer_id)?;
-        let (sender_id, sender_name) = self.get_self_identity();
+        let (sender_id, sender_name, house_id) = self.get_self_identity();
         let msg = WsMessage::VoiceClip {
             clip_id: Uuid::new_v4().to_string(),
             audio_data: general_purpose::STANDARD.decode(audio_data)?,
@@ -418,6 +448,7 @@ impl MessageHandler {
             duration_ms: 0,
             sender_id,
             sender_name,
+            house_id,
             timestamp: Utc::now(),
             nonce: Uuid::new_v4().to_string(),
         };
@@ -426,7 +457,7 @@ impl MessageHandler {
     
     pub async fn send_default_alert(&self, target_peer_id: String) -> Result<()> {
         let target_id = Uuid::parse_str(&target_peer_id)?;
-        let (sender_id, sender_name) = self.get_self_identity();
+        let (sender_id, sender_name, house_id) = self.get_self_identity();
         let msg = WsMessage::Alert {
             alert_id: "default".to_string(),
             alert_name: "Default Alert".to_string(),
@@ -434,6 +465,7 @@ impl MessageHandler {
             format: AudioFormat::Wav,
             sender_id,
             sender_name,
+            house_id,
             timestamp: Utc::now(),
             nonce: Uuid::new_v4().to_string(),
         };
@@ -442,7 +474,7 @@ impl MessageHandler {
     
     pub async fn send_custom_alert(&self, target_peer_id: String, alert_id: String) -> Result<()> {
         let target_id = Uuid::parse_str(&target_peer_id)?;
-        let (sender_id, sender_name) = self.get_self_identity();
+        let (sender_id, sender_name, house_id) = self.get_self_identity();
         let cfg_alert = self
             .config
             .load()
@@ -460,6 +492,7 @@ impl MessageHandler {
             format: alert.format,
             sender_id,
             sender_name,
+            house_id,
             timestamp: Utc::now(),
             nonce: Uuid::new_v4().to_string(),
         };
@@ -504,11 +537,11 @@ impl MessageHandler {
         Ok(())
     }
     
-    fn get_self_identity(&self) -> (Uuid, String) {
+    fn get_self_identity(&self) -> (Uuid, String, Option<Uuid>) {
         if let Ok(cfg) = self.config.load() {
-            (cfg.self_peer.peer_id, cfg.self_peer.peer_name)
+            (cfg.self_peer.peer_id, cfg.self_peer.peer_name, cfg.house.map(|h| h.house_id))
         } else {
-            (Uuid::nil(), "Ding Peer".to_string())
+            (Uuid::nil(), "Ding Peer".to_string(), None)
         }
     }
     

@@ -17,7 +17,7 @@ const emit = defineEmits<Emits>()
 </script>
 
 <template>
-  <header class="header glass" data-tauri-drag-region>
+  <header class="header" data-tauri-drag-region>
     <div class="header__title" data-tauri-drag-region>
       <span class="header__name" data-tauri-drag-region>Ding</span>
       <span class="header__tagline" data-tauri-drag-region>{{ props.houseName || "No House" }} • {{ props.memberCount }} member{{ props.memberCount !== 1 ? "s" : "" }}</span>

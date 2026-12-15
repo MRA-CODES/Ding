@@ -93,34 +93,14 @@ class VoiceRecordOverlayActivity : ComponentActivity() {
         val app = application as DingApplication
 
         setContent {
-            LiquidGlassTheme {
+            val cfgState by app.dataStore.configFlow.collectAsStateWithLifecycle(initialValue = null)
+            LiquidGlassTheme(accentTint = cfgState?.settings?.accentTint ?: "blue") {
                 val scope = rememberCoroutineScope()
                 val amplitude by app.audioRecorder.amplitude.collectAsStateWithLifecycle()
                 var isRecording by remember { mutableStateOf(false) }
                 var isSending by remember { mutableStateOf(false) }
                 var seconds by remember { mutableIntStateOf(0) }
                 var errorText by remember { mutableStateOf<String?>(null) }
-
-                // Auto-start recording when opened with permission
-                LaunchedEffect(hasPermissionState) {
-                    if (hasPermissionState && !isRecording && !isSending) {
-                        if (app.audioRecorder.startRecording()) {
-                            isRecording = true
-                        }
-                    }
-                }
-
-                LaunchedEffect(isRecording) {
-                    seconds = 0
-                    while (isActive && isRecording) {
-                        delay(1000L)
-                        seconds += 1
-                        if (seconds >= 20) {
-                            // Auto-stop and send at 20s cap
-                            break
-                        }
-                    }
-                }
 
                 fun stopAndSend() {
                     if (!isRecording || isSending) return
@@ -140,7 +120,7 @@ class VoiceRecordOverlayActivity : ComponentActivity() {
                                 HistoryAlert(
                                     id = UUID.randomUUID().toString(),
                                     senderId = cfg.selfPeer.peerId,
-                                    senderName = "${cfg.selfPeer.peerName} (Self Test)",
+                                    senderName = "${cfg.selfPeer.peerName} (Self)",
                                     type = "voice",
                                     label = "Voice Note",
                                     audioData = b64
@@ -156,7 +136,8 @@ class VoiceRecordOverlayActivity : ComponentActivity() {
                                 senderId = cfg.selfPeer.peerId,
                                 senderName = cfg.selfPeer.peerName,
                                 wavBytes = wavBytes,
-                                durationMs = durationMs
+                                durationMs = durationMs,
+                                houseId = cfg.house?.houseId
                             )
                             res.onSuccess {
                                 app.dataStore.appendHistory(
@@ -175,6 +156,27 @@ class VoiceRecordOverlayActivity : ComponentActivity() {
                                 isSending = false
                                 errorText = err.message ?: "Could not reach $peerName"
                             }
+                        }
+                    }
+                }
+
+                // Auto-start recording when opened with permission
+                LaunchedEffect(hasPermissionState) {
+                    if (hasPermissionState && !isRecording && !isSending) {
+                        if (app.audioRecorder.startRecording()) {
+                            isRecording = true
+                        }
+                    }
+                }
+
+                LaunchedEffect(isRecording) {
+                    seconds = 0
+                    while (isActive && isRecording) {
+                        delay(1000L)
+                        seconds += 1
+                        if (seconds >= 20) {
+                            stopAndSend()
+                            break
                         }
                     }
                 }

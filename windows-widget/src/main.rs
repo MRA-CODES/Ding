@@ -23,7 +23,9 @@ use alert_widget::{
     platform::{
         setup_window_vibrancy,
         windows::{
-            send_to_desktop_bottom, set_widget_always_on_top, update_acrylic_tint,
+            allow_windows_firewall, is_firewall_rule_configured, is_launch_on_startup_enabled,
+            send_to_desktop_bottom, set_launch_on_startup, set_widget_always_on_top,
+            trim_working_set, update_acrylic_tint,
         },
     },
 };
@@ -248,6 +250,7 @@ async fn rename_house(state: tauri::State<'_, AppState>, house_name: String) -> 
 
 #[tauri::command]
 async fn leave_house(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let _ = state.discovery.send_goodbye().await;
     state.config.leave_house().await.map_err(|e| e.to_string())
 }
 
@@ -271,6 +274,42 @@ async fn update_behavior_settings(
         set_widget_always_on_top(&window, always_on_top);
     }
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SystemIntegrationStatus {
+    launch_on_startup: bool,
+    firewall_allowed: bool,
+    exe_path: String,
+    is_dev_build: bool,
+}
+
+#[tauri::command]
+async fn get_system_integration_status() -> Result<SystemIntegrationStatus, String> {
+    let exe_path = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let is_dev_build = cfg!(debug_assertions);
+    Ok(SystemIntegrationStatus {
+        launch_on_startup: is_launch_on_startup_enabled(),
+        firewall_allowed: is_firewall_rule_configured(),
+        exe_path,
+        is_dev_build,
+    })
+}
+
+#[tauri::command]
+async fn toggle_launch_on_startup(enabled: bool) -> Result<bool, String> {
+    set_launch_on_startup(enabled)?;
+    Ok(is_launch_on_startup_enabled())
+}
+
+#[tauri::command]
+async fn allow_firewall_access() -> Result<bool, String> {
+    tokio::task::spawn_blocking(allow_windows_firewall)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -396,6 +435,7 @@ async fn save_window_size(
 #[cfg(target_os = "windows")]
 fn configure_main_window(window: &tauri::WebviewWindow) {
     let _ = window.set_decorations(false);
+    let _ = window.set_shadow(false);
     let _ = window.set_maximizable(false);
     let _ = window.set_minimizable(false);
     let _ = window.set_always_on_top(false);
@@ -406,6 +446,17 @@ fn configure_main_window(window: &tauri::WebviewWindow) {
 }
 
 fn main() {
+    // Use a minimal 2-thread Tokio runtime with compact 512KB thread stacks to reduce RAM.
+    if let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(512 * 1024)
+        .enable_all()
+        .build()
+    {
+        tauri::async_runtime::set(rt.handle().clone());
+        std::mem::forget(rt);
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
@@ -474,6 +525,10 @@ fn main() {
                 #[cfg(target_os = "windows")]
                 {
                     configure_main_window(&window);
+                    if is_launch_on_startup_enabled() {
+                        // Refresh startup registry path silently if the exe moved
+                        let _ = set_launch_on_startup(true);
+                    }
                     if let Ok(cfg) = state.config.load() {
                         let _ = update_acrylic_tint(
                             &window,
@@ -497,6 +552,17 @@ fn main() {
                             height: h as f64,
                         }));
                     }
+                    let on_top = config_store
+                        .load()
+                        .map(|c| c.settings.always_on_top)
+                        .unwrap_or(false);
+                    set_widget_always_on_top(&window, on_top);
+                }
+                trim_working_set();
+                let mut interval = tokio::time::interval(Duration::from_secs(60));
+                loop {
+                    interval.tick().await;
+                    trim_working_set();
                 }
             });
             
@@ -517,6 +583,9 @@ fn main() {
             rename_house,
             leave_house,
             update_behavior_settings,
+            get_system_integration_status,
+            toggle_launch_on_startup,
+            allow_firewall_access,
             start_recording,
             stop_recording,
             send_voice_clip,
@@ -536,8 +605,9 @@ fn main() {
         .on_window_event(|window, event| {
             match event {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
-                    // Hide instead of close
+                    // Hide instead of close and reclaim idle working set
                     let _ = window.hide();
+                    trim_working_set();
                     api.prevent_close();
                 }
                 tauri::WindowEvent::Focused(_) => {

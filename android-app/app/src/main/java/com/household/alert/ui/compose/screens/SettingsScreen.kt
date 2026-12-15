@@ -40,6 +40,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -62,8 +63,8 @@ fun SettingsScreen(
     onRenameHouse: (String) -> Unit,
     onVolumeChange: (Float) -> Unit,
     onTestSound: () -> Unit,
-    onBehaviorChange: (autoPlay: Boolean?, muted: Boolean?) -> Unit,
-    onGlassAppearanceChange: (blur: Float, transparency: Float, accent: String) -> Unit,
+    onBehaviorChange: (autoPlay: Boolean?, muted: Boolean?, showNotifications: Boolean?, showOfflineMembers: Boolean?) -> Unit,
+    onWidgetGlassChange: (blur: Float, transparency: Float, accent: String, widgetCompact: Boolean) -> Unit,
     onChangePin: (String) -> Unit,
     onRefreshPeers: () -> Unit,
     onLeaveHouse: () -> Unit,
@@ -107,7 +108,7 @@ fun SettingsScreen(
             fontSize = 12.sp
         )
 
-        // 1. Liquid Glass Appearance & Accent Tint
+        // 1. Home Screen Widget Liquid Glass Customization
         Column(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier
@@ -115,19 +116,94 @@ fun SettingsScreen(
                 .liquidGlassSurface(cornerRadius = 22.dp, strong = true)
                 .padding(16.dp)
         ) {
-            Text("LIQUID GLASS APPEARANCE", color = LiquidGlassColors.TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            Text("HOME WIDGET LIQUID GLASS", color = LiquidGlassColors.TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            Text(
+                text = "Applies live to your 4×5 Home Screen Widget",
+                color = LiquidGlassColors.TextSecondary,
+                fontSize = 11.5.sp
+            )
+
+            // Live Mini Widget Glass Preview
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(
+                        Brush.linearGradient(
+                            colors = listOf(
+                                style.accent.deep.copy(alpha = 0.55f),
+                                Color(0xFF1A2233),
+                                style.accent.primary.copy(alpha = 0.35f)
+                            )
+                        )
+                    )
+                    .padding(10.dp)
+            ) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0xFF0B0E14).copy(alpha = transparency.coerceIn(0.15f, 0.92f)))
+                        .border(
+                            1.dp,
+                            Brush.linearGradient(
+                                listOf(
+                                    Color.White.copy(alpha = 0.16f + blur * 0.36f),
+                                    Color.White.copy(alpha = 0.08f + blur * 0.14f)
+                                )
+                            ),
+                            RoundedCornerShape(16.dp)
+                        )
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Widget Preview",
+                            color = Color.White,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(style.accent.primary)
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text("Ding", color = Color.White, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color.White.copy(alpha = 0.055f + blur * 0.085f))
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = "Frosted glass • ${(transparency * 100).roundToInt()}% opacity",
+                            color = LiquidGlassColors.TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+            }
 
             Text(
-                text = "Glass Blur & Glow: ${(blur * 100).roundToInt()}%",
+                text = "Widget Frost & Specular Glow: ${(blur * 100).roundToInt()}%",
                 color = LiquidGlassColors.TextPrimary,
                 fontSize = 13.sp
             )
             Slider(
                 value = blur,
-                valueRange = 0.2f..1f,
+                valueRange = 0f..1f,
                 onValueChange = {
                     blur = it
-                    onGlassAppearanceChange(it, transparency, state.accentTint)
+                    onWidgetGlassChange(it, transparency, state.accentTint, state.widgetCompact)
                 },
                 colors = SliderDefaults.colors(
                     thumbColor = style.accent.light,
@@ -136,16 +212,16 @@ fun SettingsScreen(
             )
 
             Text(
-                text = "Glass Transparency: ${(transparency * 100).roundToInt()}%",
+                text = "Widget Glass Opacity: ${(transparency * 100).roundToInt()}%",
                 color = LiquidGlassColors.TextPrimary,
                 fontSize = 13.sp
             )
             Slider(
                 value = transparency,
-                valueRange = 0.25f..1f,
+                valueRange = 0.15f..0.92f,
                 onValueChange = {
                     transparency = it
-                    onGlassAppearanceChange(blur, it, state.accentTint)
+                    onWidgetGlassChange(blur, it, state.accentTint, state.widgetCompact)
                 },
                 colors = SliderDefaults.colors(
                     thumbColor = style.accent.light,
@@ -153,7 +229,36 @@ fun SettingsScreen(
                 )
             )
 
-            Text("Accent Tint", color = LiquidGlassColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Compact Widget Layout", color = LiquidGlassColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text("Tighter spacing for more household members", color = LiquidGlassColors.TextMuted, fontSize = 11.5.sp)
+                }
+                Switch(
+                    checked = state.widgetCompact,
+                    onCheckedChange = { onWidgetGlassChange(blur, transparency, state.accentTint, it) },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = style.accent.primary
+                    )
+                )
+            }
+        }
+
+        // 2. App Theme & Display Preferences
+        Column(
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .liquidGlassSurface(cornerRadius = 20.dp)
+                .padding(16.dp)
+        ) {
+            Text("THEME & PREFERENCES", color = LiquidGlassColors.TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            Text("Accent Color (App & Widget)", color = LiquidGlassColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
             Row(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxWidth()
@@ -172,7 +277,7 @@ fun SettingsScreen(
                                 RoundedCornerShape(14.dp)
                             )
                             .clickable {
-                                onGlassAppearanceChange(blur, transparency, preset.id)
+                                onWidgetGlassChange(blur, transparency, preset.id, state.widgetCompact)
                             }
                             .padding(vertical = 8.dp)
                     ) {
@@ -192,6 +297,44 @@ fun SettingsScreen(
                         )
                     }
                 }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Show Offline Members", color = LiquidGlassColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text("Show unreachable devices on the Home tab", color = LiquidGlassColors.TextMuted, fontSize = 11.5.sp)
+                }
+                Switch(
+                    checked = state.showOfflineMembers,
+                    onCheckedChange = { onBehaviorChange(null, null, null, it) },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = style.accent.primary
+                    )
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Alert Notifications", color = LiquidGlassColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text("Post notification banner for incoming alerts", color = LiquidGlassColors.TextMuted, fontSize = 11.5.sp)
+                }
+                Switch(
+                    checked = state.showNotifications,
+                    onCheckedChange = { onBehaviorChange(null, null, it, null) },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = style.accent.primary
+                    )
+                )
             }
         }
 
@@ -246,7 +389,7 @@ fun SettingsScreen(
                 }
                 Switch(
                     checked = state.muted,
-                    onCheckedChange = { onBehaviorChange(null, it) },
+                    onCheckedChange = { onBehaviorChange(null, it, null, null) },
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = Color.White,
                         checkedTrackColor = LiquidGlassColors.AccentRed
@@ -264,7 +407,7 @@ fun SettingsScreen(
                 }
                 Switch(
                     checked = state.autoPlay,
-                    onCheckedChange = { onBehaviorChange(it, null) },
+                    onCheckedChange = { onBehaviorChange(it, null, null, null) },
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = Color.White,
                         checkedTrackColor = style.accent.primary

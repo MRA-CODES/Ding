@@ -70,7 +70,8 @@ class PeerClient(private val httpServer: HttpServer) {
         targetAddr: String,
         targetPort: Int,
         senderId: String,
-        senderName: String
+        senderName: String,
+        houseId: String? = null
     ): Result<Unit> {
         val msg = WsMessage.Alert(
             alertId = "default",
@@ -79,6 +80,7 @@ class PeerClient(private val httpServer: HttpServer) {
             format = AudioFormat.WAV,
             senderId = senderId,
             senderName = senderName,
+            houseId = houseId,
             timestamp = Instant.now().toString(),
             nonce = UUID.randomUUID().toString()
         )
@@ -91,7 +93,8 @@ class PeerClient(private val httpServer: HttpServer) {
         targetPort: Int,
         senderId: String,
         senderName: String,
-        alert: CustomAlert
+        alert: CustomAlert,
+        houseId: String? = null
     ): Result<Unit> {
         val msg = WsMessage.Alert(
             alertId = alert.id,
@@ -100,6 +103,7 @@ class PeerClient(private val httpServer: HttpServer) {
             format = alert.format,
             senderId = senderId,
             senderName = senderName,
+            houseId = houseId,
             timestamp = Instant.now().toString(),
             nonce = UUID.randomUUID().toString()
         )
@@ -113,7 +117,8 @@ class PeerClient(private val httpServer: HttpServer) {
         senderId: String,
         senderName: String,
         wavBytes: ByteArray,
-        durationMs: Int
+        durationMs: Int,
+        houseId: String? = null
     ): Result<Unit> {
         val msg = WsMessage.VoiceClip(
             clipId = UUID.randomUUID().toString(),
@@ -122,6 +127,7 @@ class PeerClient(private val httpServer: HttpServer) {
             durationMs = durationMs,
             senderId = senderId,
             senderName = senderName,
+            houseId = houseId,
             timestamp = Instant.now().toString(),
             nonce = UUID.randomUUID().toString()
         )

@@ -178,6 +178,8 @@ pub enum WsMessage {
         format: AudioFormat,
         sender_id: Uuid,
         sender_name: String,
+        #[serde(default)]
+        house_id: Option<Uuid>,
         timestamp: DateTime<Utc>,
         nonce: String,
     },
@@ -188,6 +190,8 @@ pub enum WsMessage {
         duration_ms: u32,
         sender_id: Uuid,
         sender_name: String,
+        #[serde(default)]
+        house_id: Option<Uuid>,
         timestamp: DateTime<Utc>,
         nonce: String,
     },

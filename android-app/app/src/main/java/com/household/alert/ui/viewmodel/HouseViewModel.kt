@@ -46,8 +46,11 @@ data class HouseUiState(
     val volume: Float = 0.85f,
     val autoPlay: Boolean = true,
     val muted: Boolean = false,
-    val glassBlur: Float = 0.78f,
-    val glassTransparency: Float = 0.72f,
+    val showNotifications: Boolean = true,
+    val showOfflineMembers: Boolean = true,
+    val widgetCompact: Boolean = false,
+    val glassBlur: Float = 0.65f,
+    val glassTransparency: Float = 0.52f,
     val accentTint: String = "blue",
     val peers: List<UiPeer> = emptyList(),
     val discoveredPeers: List<DiscoveredPeer> = emptyList(),
@@ -172,6 +175,9 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
                     volume = cfg.settings.volume,
                     autoPlay = cfg.settings.autoPlay,
                     muted = cfg.settings.muted,
+                    showNotifications = cfg.settings.showNotifications,
+                    showOfflineMembers = cfg.settings.showOfflineMembers,
+                    widgetCompact = cfg.settings.widgetCompact,
                     glassBlur = cfg.settings.glassBlur,
                     glassTransparency = cfg.settings.glassTransparency,
                     accentTint = cfg.settings.accentTint,
@@ -296,7 +302,7 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
                     HistoryAlert(
                         id = UUID.randomUUID().toString(),
                         senderId = cfg.selfPeer.peerId,
-                        senderName = "${cfg.selfPeer.peerName} (Self Test)",
+                        senderName = "${cfg.selfPeer.peerName} (Self)",
                         type = "sound",
                         label = "Default Ding"
                     )
@@ -311,7 +317,8 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
                 targetAddr = targetPeer.apiAddr,
                 targetPort = targetPeer.apiPort,
                 senderId = cfg.selfPeer.peerId,
-                senderName = cfg.selfPeer.peerName
+                senderName = cfg.selfPeer.peerName,
+                houseId = cfg.house?.houseId
             )
             result.onSuccess {
                 dataStore.appendHistory(
@@ -352,7 +359,7 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
                     HistoryAlert(
                         id = UUID.randomUUID().toString(),
                         senderId = cfg.selfPeer.peerId,
-                        senderName = "${cfg.selfPeer.peerName} (Self Test)",
+                        senderName = "${cfg.selfPeer.peerName} (Self)",
                         type = "sound",
                         label = alert.name,
                         audioData = Base64.encodeToString(alert.audioData, Base64.NO_WRAP)
@@ -369,7 +376,8 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
                 targetPort = targetPeer.apiPort,
                 senderId = cfg.selfPeer.peerId,
                 senderName = cfg.selfPeer.peerName,
-                alert = alert
+                alert = alert,
+                houseId = cfg.house?.houseId
             )
             result.onSuccess {
                 dataStore.appendHistory(
@@ -417,7 +425,7 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
                     HistoryAlert(
                         id = UUID.randomUUID().toString(),
                         senderId = cfg.selfPeer.peerId,
-                        senderName = "${cfg.selfPeer.peerName} (Self Test)",
+                        senderName = "${cfg.selfPeer.peerName} (Self)",
                         type = "voice",
                         label = "Voice Note",
                         audioData = b64
@@ -435,7 +443,8 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
                 senderId = cfg.selfPeer.peerId,
                 senderName = cfg.selfPeer.peerName,
                 wavBytes = wavBytes,
-                durationMs = durationMs
+                durationMs = durationMs,
+                houseId = cfg.house?.houseId
             )
             result.onSuccess {
                 dataStore.appendHistory(
@@ -547,16 +556,20 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
 
     fun replayAlert(alert: HistoryAlert) {
         viewModelScope.launch(Dispatchers.IO) {
-            val vol = _uiState.value.volume
-            val b64 = alert.audioData
-            if (!b64.isNullOrBlank()) {
-                val bytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
-                if (bytes != null && bytes.isNotEmpty()) {
-                    audioPlayback.playAudioBytes(bytes, "wav", vol)
-                    return@launch
+            runCatching {
+                val vol = _uiState.value.volume
+                val b64 = alert.audioData
+                if (!b64.isNullOrBlank()) {
+                    val bytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        audioPlayback.playAudioBytes(bytes, "wav", vol)
+                        return@runCatching
+                    }
                 }
+                audioPlayback.playDefaultDing(vol)
+            }.onFailure { err ->
+                localTransient.update { it.copy(error = err.message ?: "Unable to replay alert") }
             }
-            audioPlayback.playDefaultDing(vol)
         }
     }
 
@@ -619,9 +632,19 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun updateBehaviorSettings(autoPlay: Boolean? = null, muted: Boolean? = null) {
+    fun updateBehaviorSettings(
+        autoPlay: Boolean? = null,
+        muted: Boolean? = null,
+        showNotifications: Boolean? = null,
+        showOfflineMembers: Boolean? = null
+    ) {
         viewModelScope.launch {
-            dataStore.updateBehaviorSettings(autoPlay = autoPlay, muted = muted)
+            dataStore.updateBehaviorSettings(
+                autoPlay = autoPlay,
+                muted = muted,
+                showNotifications = showNotifications,
+                showOfflineMembers = showOfflineMembers
+            )
         }
     }
 
@@ -651,9 +674,15 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun updateAppearance(glassBlur: Float? = null, glassTransparency: Float? = null, accentTint: String? = null) {
+    fun updateAppearance(
+        glassBlur: Float? = null,
+        glassTransparency: Float? = null,
+        accentTint: String? = null,
+        widgetCompact: Boolean? = null
+    ) {
         viewModelScope.launch {
-            dataStore.updateAppearance(glassBlur, glassTransparency, accentTint)
+            dataStore.updateAppearance(glassBlur, glassTransparency, accentTint, widgetCompact)
+            DingGlanceWidget.refreshAll(app)
         }
     }
 
@@ -674,6 +703,8 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
 
     fun leaveHouse() {
         viewModelScope.launch {
+            runCatching { discovery.sendGoodbye() }
+            discovery.clearDiscoveredPeers()
             dataStore.leaveHouse()
             localTransient.update { it.copy(pin = "", error = null, statusBanner = null) }
             DingGlanceWidget.refreshAll(app)

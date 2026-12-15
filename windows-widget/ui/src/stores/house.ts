@@ -142,6 +142,10 @@ export const useHouseStore = defineStore("house", () => {
   const showNotifications = ref(true)
   const alwaysOnTop = ref(false)
   const muted = ref(false)
+  const launchOnStartup = ref(false)
+  const firewallAllowed = ref(false)
+  const exePath = ref("")
+  const isDevBuild = ref(false)
   const glassBlur = ref(20)
   const glassDarkness = ref(0.58)
   const accentColor = ref<"blue" | "emerald" | "amber" | "violet">("blue")
@@ -268,6 +272,7 @@ export const useHouseStore = defineStore("house", () => {
 
       // Start discovery
       await startDiscovery()
+      await refreshSystemStatus()
     } catch (e) {
       error.value = typeof e === "string" ? e : (e as Error).message
       console.error("Failed to initialize:", e)
@@ -285,6 +290,12 @@ export const useHouseStore = defineStore("house", () => {
         discoveryListenerRegistered = true
         await listen("peer-announced", (event) => {
           updatePeer(event.payload)
+        })
+        await listen("peer-left", (event) => {
+          const leftPeerId = typeof event.payload === "string" ? event.payload : ""
+          if (leftPeerId && leftPeerId !== selfPeerId.value) {
+            peers.value = peers.value.filter(p => p.peerId !== leftPeerId)
+          }
         })
       }
 
@@ -710,6 +721,14 @@ export const useHouseStore = defineStore("house", () => {
       await invoke("announce_house")
       const found = await invoke<any[]>("discover_peers", { timeoutMs: 1800 })
       for (const peer of found ?? []) {
+        const peerHouseId = peer.houseId ?? peer.house_id
+        const pid = peer.peerId ?? peer.peer_id
+        if (houseId.value && peerHouseId && peerHouseId !== houseId.value) {
+          if (pid && pid !== selfPeerId.value) {
+            peers.value = peers.value.filter(p => p.peerId !== pid)
+          }
+          continue
+        }
         updatePeer(peer)
       }
       showToast(`Network scanned · ${onlinePeers.value.length} online`)
@@ -747,6 +766,49 @@ export const useHouseStore = defineStore("house", () => {
     }
   }
 
+  async function refreshSystemStatus() {
+    try {
+      const status = await invoke<{
+        launchOnStartup: boolean
+        firewallAllowed: boolean
+        exePath: string
+        isDevBuild: boolean
+      }>("get_system_integration_status")
+      launchOnStartup.value = Boolean(status.launchOnStartup)
+      firewallAllowed.value = Boolean(status.firewallAllowed)
+      exePath.value = status.exePath || ""
+      isDevBuild.value = Boolean(status.isDevBuild)
+    } catch (e) {
+      console.error("Failed to query system integration status:", e)
+    }
+  }
+
+  async function toggleLaunchOnStartup(enabled: boolean) {
+    try {
+      const active = await invoke<boolean>("toggle_launch_on_startup", { enabled })
+      launchOnStartup.value = active
+      showToast(active ? "Launch on Startup enabled" : "Launch on Startup disabled")
+    } catch (e) {
+      showToast("Failed to update startup setting", "error")
+      console.error("Launch on startup failed:", e)
+    }
+  }
+
+  async function allowFirewallAccess() {
+    try {
+      const allowed = await invoke<boolean>("allow_firewall_access")
+      firewallAllowed.value = allowed
+      if (allowed) {
+        showToast("Windows Firewall rule added")
+      } else {
+        showToast("Firewall rule could not be verified", "error")
+      }
+    } catch (e) {
+      const msg = typeof e === "string" ? e : (e as Error).message
+      showToast(msg || "Firewall permission cancelled", "error")
+    }
+  }
+
   async function clearAlertHistory() {
     alertHistory.value = []
     recentAlerts.value = []
@@ -769,6 +831,10 @@ export const useHouseStore = defineStore("house", () => {
     showNotifications,
     alwaysOnTop,
     muted,
+    launchOnStartup,
+    firewallAllowed,
+    exePath,
+    isDevBuild,
     glassBlur,
     glassDarkness,
     accentColor,
@@ -799,6 +865,9 @@ export const useHouseStore = defineStore("house", () => {
     setVolume,
     updateAppearance,
     updateBehavior,
+    refreshSystemStatus,
+    toggleLaunchOnStartup,
+    allowFirewallAccess,
     testSound,
     refreshPeers,
     changePin,

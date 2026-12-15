@@ -40,16 +40,18 @@ class AudioRecorder {
         val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioEncoding)
             .coerceAtLeast(4096)
 
-        val recorder = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
-            sampleRate,
-            channelConfig,
-            audioEncoding,
-            minBuf * 2
-        )
+        val recorder = runCatching {
+            AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                sampleRate,
+                channelConfig,
+                audioEncoding,
+                minBuf * 2
+            )
+        }.getOrNull() ?: return false
 
         if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-            recorder.release()
+            runCatching { recorder.release() }
             return false
         }
 
@@ -60,7 +62,15 @@ class AudioRecorder {
         startedAtMs = System.currentTimeMillis()
         _amplitude.value = 0.08f
 
-        recorder.startRecording()
+        val started = runCatching { recorder.startRecording() }.isSuccess
+        if (!started) {
+            isRecordingFlag.set(false)
+            audioRecord = null
+            pcmBuffer = null
+            _amplitude.value = 0f
+            runCatching { recorder.release() }
+            return false
+        }
 
         readerThread = thread(start = true, name = "ding-mic-recorder") {
             val temp = ByteArray(minBuf)

@@ -10,6 +10,9 @@ interface Props {
   showNotifications: boolean
   alwaysOnTop: boolean
   muted: boolean
+  launchOnStartup: boolean
+  firewallAllowed: boolean
+  isDevBuild: boolean
   houseName: string
   houseId: string | null
   pin: string
@@ -38,6 +41,8 @@ interface Emits {
     alwaysOnTop?: boolean
     muted?: boolean
   }]
+  startupChange: [enabled: boolean]
+  allowFirewall: []
   testSound: []
   refreshPeers: []
   leaveHouse: []
@@ -61,6 +66,7 @@ const showPin = ref(false)
 const pinError = ref("")
 const confirmLeave = ref(false)
 const scanning = ref(false)
+const fixingFirewall = ref(false)
 
 const ACCENT_SWATCHES: Array<{ id: AccentId; label: string; color: string }> = [
   { id: "blue", label: "Blue", color: "#0a84ff" },
@@ -123,9 +129,21 @@ function generatePin() {
   pin.value = Math.floor(1000 + Math.random() * 9000).toString()
 }
 
-function setPlacement(onTop: boolean) {
-  alwaysOnTop.value = onTop
-  emit("behaviorChange", { alwaysOnTop: onTop })
+function toggleAlwaysOnTop() {
+  alwaysOnTop.value = !alwaysOnTop.value
+  emit("behaviorChange", { alwaysOnTop: alwaysOnTop.value })
+}
+
+function toggleStartup() {
+  emit("startupChange", !props.launchOnStartup)
+}
+
+function handleAllowFirewall() {
+  fixingFirewall.value = true
+  emit("allowFirewall")
+  setTimeout(() => {
+    fixingFirewall.value = false
+  }, 2200)
 }
 
 function toggleMuted() {
@@ -300,26 +318,53 @@ function handleConfirmLeave() {
         </div>
       </div>
 
-      <!-- Widget Window Behavior -->
+      <!-- Widget Window & Startup Behavior -->
       <div class="drawer__section">
-        <h3 class="drawer__section-title">Widget Placement</h3>
+        <h3 class="drawer__section-title">Window &amp; Startup</h3>
         <div class="settings-card">
-          <div class="segmented-toggle" role="group" aria-label="Widget placement">
+          <div class="toggle-row" style="padding-top: 0; border-top: none;" @click="toggleAlwaysOnTop" role="switch" :aria-checked="alwaysOnTop" tabindex="0" @keydown.enter.prevent="toggleAlwaysOnTop" @keydown.space.prevent="toggleAlwaysOnTop">
+            <div class="toggle-row__info">
+              <span class="toggle-row__title">Always on Top</span>
+              <span class="toggle-row__desc">Keep widget floating above other windows</span>
+            </div>
+            <span class="glass-switch" :class="{ 'glass-switch--on': alwaysOnTop }">
+              <span class="glass-switch__thumb"></span>
+            </span>
+          </div>
+
+          <div class="toggle-row" @click="toggleStartup" role="switch" :aria-checked="props.launchOnStartup" tabindex="0" @keydown.enter.prevent="toggleStartup" @keydown.space.prevent="toggleStartup">
+            <div class="toggle-row__info">
+              <span class="toggle-row__title">Launch on Startup</span>
+              <span class="toggle-row__desc">Auto-start silently on Windows sign-in (no UAC)</span>
+            </div>
+            <span class="glass-switch" :class="{ 'glass-switch--on': props.launchOnStartup }">
+              <span class="glass-switch__thumb"></span>
+            </span>
+          </div>
+
+          <div class="toggle-row" style="cursor: default;">
+            <div class="toggle-row__info">
+              <span class="toggle-row__title">Windows Firewall</span>
+              <span class="toggle-row__desc">
+                {{
+                  props.firewallAllowed
+                    ? "Allowed across Private & Public networks"
+                    : "Allow once to stop firewall prompts on login"
+                }}
+              </span>
+            </div>
             <button
               type="button"
-              class="segmented-toggle__btn"
-              :class="{ 'segmented-toggle__btn--active': !alwaysOnTop }"
-              @click="setPlacement(false)"
+              class="btn btn--compact"
+              :disabled="fixingFirewall"
+              @click="handleAllowFirewall"
+              style="font-size: 11px; padding: 0 10px;"
             >
-              Desktop Pinned
-            </button>
-            <button
-              type="button"
-              class="segmented-toggle__btn"
-              :class="{ 'segmented-toggle__btn--active': alwaysOnTop }"
-              @click="setPlacement(true)"
-            >
-              Float on Top
+              {{
+                fixingFirewall
+                  ? "Allowing..."
+                  : (props.firewallAllowed ? "Allowed" : "Allow Now")
+              }}
             </button>
           </div>
         </div>

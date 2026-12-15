@@ -27,10 +27,13 @@
                                     "fullscreen":  false,
                                     "decorations":  false,
                                     "transparent":  true,
+                                    "shadow":  false,
                                     "alwaysOnTop":  false,
                                     "visible":  true,
                                     "focus":  true,
-                                    "skipTaskbar":  true
+                                    "skipTaskbar":  true,
+                                    "browserExtensionsEnabled":  false,
+                                    "additionalBrowserArgs":  "--disable-gpu-shader-disk-cache --disable-extensions --disable-background-networking --disable-sync --disable-default-apps --disable-dev-shm-usage --renderer-process-limit=1 --js-flags=--max-old-space-size=24 --disable-features=msWebOOUI,msPdfOOUI,Translate,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion"
                                 }
                             ],
                 "security":  {

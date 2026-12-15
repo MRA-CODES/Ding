@@ -157,7 +157,7 @@ class UdpDiscoveryService(
         sendBroadcast(json.encodeToString(DiscoveryMessage.serializer(), announce))
     }
 
-    private suspend fun sendGoodbye() = withContext(Dispatchers.IO) {
+    suspend fun sendGoodbye() = withContext(Dispatchers.IO) {
         val cfg = dataStore.loadConfig()
         val house = cfg.house ?: return@withContext
         val goodbye = DiscoveryMessage.Goodbye(
@@ -166,6 +166,11 @@ class UdpDiscoveryService(
             timestamp = Instant.now().toString()
         )
         sendBroadcast(json.encodeToString(DiscoveryMessage.serializer(), goodbye))
+    }
+
+    fun clearDiscoveredPeers() {
+        discoveredMap.clear()
+        _discoveredPeers.value = emptyList()
     }
 
     fun getDiscoveredPeersSnapshot(): List<DiscoveredPeer> = discoveredMap.values.toList()
@@ -222,7 +227,15 @@ class UdpDiscoveryService(
 
             is DiscoveryMessage.Announce -> {
                 if (msg.peerId == cfg.selfPeer.peerId) return
-                if (cfg.house != null && msg.houseId != cfg.house.houseId) return
+                if (cfg.house != null && msg.houseId != cfg.house.houseId) {
+                    if (cfg.knownPeers.containsKey(msg.peerId)) {
+                        dataStore.removePeer(msg.peerId)
+                        discoveredMap.remove(msg.peerId)
+                        _discoveredPeers.value = discoveredMap.values.toList()
+                        onPeersChanged()
+                    }
+                    return
+                }
 
                 val now = Instant.now().toString()
                 val peer = DiscoveredPeer(
@@ -272,6 +285,9 @@ class UdpDiscoveryService(
                 if (msg.houseId != house.houseId) return
                 discoveredMap.remove(msg.peerId)
                 _discoveredPeers.value = discoveredMap.values.toList()
+                if (cfg.knownPeers.containsKey(msg.peerId)) {
+                    dataStore.removePeer(msg.peerId)
+                }
                 onPeersChanged()
             }
         }

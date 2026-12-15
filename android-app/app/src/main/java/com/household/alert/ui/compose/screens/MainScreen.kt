@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -193,6 +194,11 @@ fun MainScreen(
 
         // Scrollable Member List
         val allAlerts = state.customAlerts.values.toList()
+        val visiblePeers = if (state.showOfflineMembers) {
+            state.peers
+        } else {
+            state.peers.filter { it.isSelf || it.isOnline }
+        }
         LazyColumn(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             contentPadding = PaddingValues(bottom = 10.dp),
@@ -200,7 +206,7 @@ fun MainScreen(
                 .weight(1f)
                 .fillMaxWidth()
         ) {
-            items(state.peers, key = { it.peerId }) { peer ->
+            items(visiblePeers, key = { it.peerId }) { peer ->
                 MemberCard(
                     peer = peer,
                     customAlerts = allAlerts,
@@ -242,6 +248,7 @@ fun MainScreen(
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
+                                .widthIn(max = 185.dp)
                                 .clip(RoundedCornerShape(999.dp))
                                 .background(LiquidGlassColors.GlassPillBrush)
                                 .border(1.dp, Color(0x2BFFFFFF), RoundedCornerShape(999.dp))
@@ -257,19 +264,21 @@ fun MainScreen(
                                 modifier = Modifier.size(14.dp)
                             )
                             Spacer(Modifier.width(6.dp))
-                            Column {
+                            Column(modifier = Modifier.weight(1f, fill = false)) {
                                 Text(
                                     text = alert.senderName,
                                     color = LiquidGlassColors.TextPrimary,
                                     fontSize = 11.5.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
                                     text = alert.label,
                                     color = LiquidGlassColors.TextMuted,
                                     fontSize = 10.sp,
-                                    maxLines = 1
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                             Spacer(Modifier.width(6.dp))

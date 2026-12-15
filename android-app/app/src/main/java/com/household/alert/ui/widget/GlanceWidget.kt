@@ -2,9 +2,17 @@ package com.household.alert.ui.widget
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.RadialGradient
+import android.graphics.RectF
+import android.graphics.Shader
 import android.util.Base64
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.glance.ColorFilter
@@ -29,6 +37,7 @@ import androidx.glance.background
 import androidx.glance.layout.Alignment
 import androidx.glance.layout.Box
 import androidx.glance.layout.Column
+import androidx.glance.layout.ContentScale
 import androidx.glance.layout.Row
 import androidx.glance.layout.Spacer
 import androidx.glance.layout.fillMaxSize
@@ -49,11 +58,13 @@ import com.household.alert.protocol.AudioFormat
 import com.household.alert.protocol.CustomAlert
 import com.household.alert.protocol.HistoryAlert
 import com.household.alert.protocol.PeerType
+import com.household.alert.ui.compose.AccentPreset
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.time.Duration
 import java.time.Instant
 import java.util.UUID
+import kotlin.math.roundToInt
 
 /**
  * 4x5 Apple Liquid Glass Jetpack Glance Home Screen Widget.
@@ -130,6 +141,16 @@ class DingGlanceWidget : GlanceAppWidget() {
             .map { WidgetCustomAlertItem(id = it.id, name = it.name) }
         val customAlertList = userAlertItems + presetItems
 
+        val accent = AccentPreset.fromId(config.settings.accentTint)
+        val darkness = config.settings.glassTransparency.coerceIn(0.15f, 0.92f)
+        val frost = config.settings.glassBlur.coerceIn(0f, 1f)
+        val compact = config.settings.widgetCompact
+        val backdropBitmap = renderLiquidGlassBackdrop(
+            darkness = darkness,
+            frost = frost,
+            accentColor = accent.primary.toArgb()
+        )
+
         provideContent {
             WidgetContent(
                 context = context,
@@ -137,10 +158,102 @@ class DingGlanceWidget : GlanceAppWidget() {
                 members = members,
                 expandedPeerId = expandedPeerId,
                 customAlerts = customAlertList,
-                recentAlerts = history.take(2)
+                recentAlerts = history.take(2),
+                backdropBitmap = backdropBitmap,
+                darkness = darkness,
+                frost = frost,
+                compact = compact,
+                accentPrimary = accent.primary,
+                accentLight = accent.light
             )
         }
     }
+}
+
+private fun renderLiquidGlassBackdrop(
+    darkness: Float,
+    frost: Float,
+    accentColor: Int
+): Bitmap {
+    val width = 600
+    val height = 750
+    val corner = 54f
+    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bitmap)
+    val rect = RectF(1.5f, 1.5f, width - 1.5f, height - 1.5f)
+
+    // Base translucent obsidian glass controlled by darkness slider
+    val baseAlpha = (darkness.coerceIn(0.15f, 0.92f) * 230f).roundToInt().coerceIn(28, 224)
+    val basePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.argb(baseAlpha, 11, 14, 20)
+    }
+    canvas.drawRoundRect(rect, corner, corner, basePaint)
+
+    // Frosted diagonal glass sheen controlled by frost slider
+    if (frost > 0.01f) {
+        val topWhite = (14 + frost * 44f).roundToInt().coerceIn(0, 72)
+        val midWhite = (4 + frost * 14f).roundToInt().coerceIn(0, 26)
+        val botBlack = (10 + frost * 22f).roundToInt().coerceIn(0, 44)
+        val frostPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(
+                0f, 0f, width.toFloat(), height.toFloat(),
+                intArrayOf(
+                    android.graphics.Color.argb(topWhite, 255, 255, 255),
+                    android.graphics.Color.argb(midWhite, 255, 255, 255),
+                    android.graphics.Color.argb(botBlack, 0, 0, 0)
+                ),
+                floatArrayOf(0f, 0.45f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawRoundRect(rect, corner, corner, frostPaint)
+
+        // Subtle ambient refraction glow in top-left corner using user's accent color
+        val glowAlpha = (frost * 34f).roundToInt().coerceIn(0, 45)
+        val glowColor = android.graphics.Color.argb(
+            glowAlpha,
+            android.graphics.Color.red(accentColor),
+            android.graphics.Color.green(accentColor),
+            android.graphics.Color.blue(accentColor)
+        )
+        val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = RadialGradient(
+                width * 0.16f,
+                height * 0.10f,
+                width * 0.72f,
+                intArrayOf(glowColor, android.graphics.Color.TRANSPARENT),
+                floatArrayOf(0f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.save()
+        val clipPath = android.graphics.Path().apply { addRoundRect(rect, corner, corner, android.graphics.Path.Direction.CW) }
+        canvas.clipPath(clipPath)
+        canvas.drawRoundRect(rect, corner, corner, glowPaint)
+        canvas.restore()
+    }
+
+    // Continuous 1dp specular rim stroke around all 4 rounded corners
+    val rimStart = (44 + frost * 96f).roundToInt().coerceIn(36, 150)
+    val rimMid = (16 + frost * 28f).roundToInt().coerceIn(14, 52)
+    val rimEnd = (26 + frost * 44f).roundToInt().coerceIn(22, 84)
+    val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2.6f
+        shader = LinearGradient(
+            0f, 0f, width.toFloat(), height.toFloat(),
+            intArrayOf(
+                android.graphics.Color.argb(rimStart, 255, 255, 255),
+                android.graphics.Color.argb(rimMid, 255, 255, 255),
+                android.graphics.Color.argb(rimEnd, 255, 255, 255)
+            ),
+            floatArrayOf(0f, 0.52f, 1f),
+            Shader.TileMode.CLAMP
+        )
+    }
+    canvas.drawRoundRect(rect, corner, corner, rimPaint)
+
+    return bitmap
 }
 
 private data class WidgetPeerItem(
@@ -165,136 +278,157 @@ private fun WidgetContent(
     members: List<WidgetPeerItem>,
     expandedPeerId: String?,
     customAlerts: List<WidgetCustomAlertItem>,
-    recentAlerts: List<HistoryAlert>
+    recentAlerts: List<HistoryAlert>,
+    backdropBitmap: Bitmap,
+    darkness: Float,
+    frost: Float,
+    compact: Boolean,
+    accentPrimary: Color,
+    accentLight: Color
 ) {
     val openAppIntent = Intent(context, MainActivity::class.java).apply {
         flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
     }
     val onlineCount = members.count { it.isOnline }
+    val cardAlpha = (0.055f + frost * 0.085f + darkness * 0.025f).coerceIn(0.05f, 0.17f)
+    val cardBgColor = Color.White.copy(alpha = cardAlpha)
+    val headerBgColor = Color.White.copy(alpha = (cardAlpha + 0.02f).coerceAtMost(0.20f))
+    val outerPad = if (compact) 10.dp else 12.dp
+    val sectionGap = if (compact) 6.dp else 8.dp
 
-    Column(
+    Box(
         modifier = GlanceModifier
             .fillMaxSize()
             .cornerRadius(24.dp)
-            .background(ColorProvider(Color(0xEB0B0E14)))
-            .padding(12.dp)
     ) {
-        // Specular top-edge liquid glass highlight
-        Box(
-            modifier = GlanceModifier
-                .fillMaxWidth()
-                .height(1.dp)
-                .background(ColorProvider(Color(0x40FFFFFF)))
-        ) {}
+        Image(
+            provider = ImageProvider(backdropBitmap),
+            contentDescription = null,
+            contentScale = ContentScale.FillBounds,
+            modifier = GlanceModifier.fillMaxSize()
+        )
 
-        Spacer(GlanceModifier.height(6.dp))
-
-        // 1. TOP BAR: Ding + House Name + Online Member Count Badge
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
+        Column(
             modifier = GlanceModifier
-                .fillMaxWidth()
-                .cornerRadius(16.dp)
-                .background(ColorProvider(Color(0x16FFFFFF)))
-                .clickable(actionStartActivity(openAppIntent))
-                .padding(horizontal = 12.dp, vertical = 9.dp)
+                .fillMaxSize()
+                .padding(outerPad)
         ) {
-            Column(modifier = GlanceModifier.defaultWeight()) {
-                Text(
-                    text = "Ding",
-                    style = TextStyle(
-                        color = ColorProvider(Color.White),
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                )
-                Text(
-                    text = if (houseName.isNullOrBlank()) "Tap to set up house" else houseName,
-                    style = TextStyle(
-                        color = ColorProvider(Color(0xB8FFFFFF)),
-                        fontSize = 11.sp
-                    ),
-                    maxLines = 1
-                )
-            }
-
-            // Online badge pill
+            // 1. TOP BAR: Ding + House Name + Online Member Count Badge
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = GlanceModifier
-                    .cornerRadius(999.dp)
-                    .background(ColorProvider(Color(0x24FFFFFF)))
-                    .padding(horizontal = 9.dp, vertical = 4.dp)
-            ) {
-                Box(
-                    modifier = GlanceModifier
-                        .size(7.dp)
-                        .cornerRadius(999.dp)
-                        .background(
-                            ColorProvider(
-                                if (houseName.isNullOrBlank()) Color(0xFF8E8E93) else Color(0xFF30D158)
-                            )
-                        )
-                ) {}
-                Spacer(GlanceModifier.width(5.dp))
-                Text(
-                    text = if (houseName.isNullOrBlank()) "Setup" else "$onlineCount/${members.size} online",
-                    style = TextStyle(
-                        color = ColorProvider(Color.White),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                )
-            }
-        }
-
-        Spacer(GlanceModifier.height(8.dp))
-
-        // 2. MIDDLE SCROLLABLE MEMBER LIST (Dedicated space via defaultWeight)
-        if (houseName.isNullOrBlank()) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = GlanceModifier
                     .fillMaxWidth()
-                    .defaultWeight()
-                    .cornerRadius(18.dp)
-                    .background(ColorProvider(Color(0x12FFFFFF)))
+                    .cornerRadius(16.dp)
+                    .background(ColorProvider(headerBgColor))
                     .clickable(actionStartActivity(openAppIntent))
-                    .padding(16.dp)
+                    .padding(horizontal = 12.dp, vertical = if (compact) 7.dp else 9.dp)
             ) {
-                Text(
-                    text = "Tap to create or join a household on Wi-Fi",
-                    style = TextStyle(
-                        color = ColorProvider(Color(0xD6FFFFFF)),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                )
-            }
-        } else {
-            LazyColumn(
-                modifier = GlanceModifier
-                    .fillMaxWidth()
-                    .defaultWeight()
-            ) {
-                items(members, itemId = { it.peerId.hashCode().toLong() }) { peer ->
-                    Column(modifier = GlanceModifier.fillMaxWidth()) {
-                        WidgetMemberCard(
-                            context = context,
-                            peer = peer,
-                            isExpanded = expandedPeerId == peer.peerId,
-                            customAlerts = customAlerts
+                Column(modifier = GlanceModifier.defaultWeight()) {
+                    Text(
+                        text = "Ding",
+                        style = TextStyle(
+                            color = ColorProvider(Color.White),
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
                         )
-                        Spacer(GlanceModifier.height(7.dp))
+                    )
+                    Text(
+                        text = if (houseName.isNullOrBlank()) "Tap to set up house" else houseName,
+                        style = TextStyle(
+                            color = ColorProvider(Color(0xB8FFFFFF)),
+                            fontSize = 11.sp
+                        ),
+                        maxLines = 1
+                    )
+                }
+
+                // Online badge pill
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = GlanceModifier
+                        .cornerRadius(999.dp)
+                        .background(ColorProvider(Color.White.copy(alpha = (cardAlpha + 0.05f).coerceAtMost(0.24f))))
+                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                ) {
+                    Box(
+                        modifier = GlanceModifier
+                            .size(7.dp)
+                            .cornerRadius(999.dp)
+                            .background(
+                                ColorProvider(
+                                    if (houseName.isNullOrBlank()) Color(0xFF8E8E93) else Color(0xFF30D158)
+                                )
+                            )
+                    ) {}
+                    Spacer(GlanceModifier.width(5.dp))
+                    Text(
+                        text = if (houseName.isNullOrBlank()) "Setup" else "$onlineCount/${members.size} online",
+                        style = TextStyle(
+                            color = ColorProvider(Color.White),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    )
+                }
+            }
+
+            Spacer(GlanceModifier.height(sectionGap))
+
+            // 2. MIDDLE SCROLLABLE MEMBER LIST (Dedicated space via defaultWeight)
+            if (houseName.isNullOrBlank()) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = GlanceModifier
+                        .fillMaxWidth()
+                        .defaultWeight()
+                        .cornerRadius(18.dp)
+                        .background(ColorProvider(cardBgColor))
+                        .clickable(actionStartActivity(openAppIntent))
+                        .padding(16.dp)
+                ) {
+                    Text(
+                        text = "Tap to create or join a household on Wi-Fi",
+                        style = TextStyle(
+                            color = ColorProvider(Color(0xD6FFFFFF)),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = GlanceModifier
+                        .fillMaxWidth()
+                        .defaultWeight()
+                ) {
+                    items(members, itemId = { it.peerId.hashCode().toLong() }) { peer ->
+                        Column(modifier = GlanceModifier.fillMaxWidth()) {
+                            WidgetMemberCard(
+                                context = context,
+                                peer = peer,
+                                isExpanded = expandedPeerId == peer.peerId,
+                                customAlerts = customAlerts,
+                                cardBgColor = cardBgColor,
+                                compact = compact,
+                                accentPrimary = accentPrimary,
+                                accentLight = accentLight
+                            )
+                            Spacer(GlanceModifier.height(if (compact) 5.dp else 7.dp))
+                        }
                     }
                 }
             }
+
+            Spacer(GlanceModifier.height(sectionGap))
+
+            // 3. SEPARATE BOTTOM "RECENT ALERTS" BAR
+            WidgetRecentAlertsBar(
+                recentAlerts = recentAlerts,
+                cardBgColor = cardBgColor,
+                accentLight = accentLight,
+                compact = compact
+            )
         }
-
-        Spacer(GlanceModifier.height(8.dp))
-
-        // 3. SEPARATE BOTTOM "RECENT ALERTS" BAR (Completely outside LazyColumn)
-        WidgetRecentAlertsBar(recentAlerts = recentAlerts)
     }
 }
 
@@ -303,7 +437,11 @@ private fun WidgetMemberCard(
     context: Context,
     peer: WidgetPeerItem,
     isExpanded: Boolean,
-    customAlerts: List<WidgetCustomAlertItem>
+    customAlerts: List<WidgetCustomAlertItem>,
+    cardBgColor: Color,
+    compact: Boolean,
+    accentPrimary: Color,
+    accentLight: Color
 ) {
     val overlayIntent = Intent(context, VoiceRecordOverlayActivity::class.java).apply {
         flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -318,8 +456,8 @@ private fun WidgetMemberCard(
         modifier = GlanceModifier
             .fillMaxWidth()
             .cornerRadius(16.dp)
-            .background(ColorProvider(Color(0x18FFFFFF)))
-            .padding(horizontal = 10.dp, vertical = 8.dp)
+            .background(ColorProvider(cardBgColor))
+            .padding(horizontal = 10.dp, vertical = if (compact) 6.dp else 8.dp)
     ) {
         // Main One-Line Card Row: [Status + Name] [Mic] [Split Ding | Arrow]
         Row(
@@ -342,35 +480,33 @@ private fun WidgetMemberCard(
                         )
                 ) {}
                 Spacer(GlanceModifier.width(7.dp))
-                Column(modifier = GlanceModifier.defaultWeight()) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = peer.peerName,
+                    style = TextStyle(
+                        color = ColorProvider(Color.White),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    ),
+                    modifier = GlanceModifier.defaultWeight(),
+                    maxLines = 1
+                )
+                if (peer.isSelf) {
+                    Spacer(GlanceModifier.width(5.dp))
+                    Box(
+                        modifier = GlanceModifier
+                            .cornerRadius(999.dp)
+                            .background(ColorProvider(accentPrimary.copy(alpha = 0.85f)))
+                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                    ) {
                         Text(
-                            text = peer.peerName,
+                            text = "YOU",
                             style = TextStyle(
                                 color = ColorProvider(Color.White),
-                                fontSize = 13.sp,
+                                fontSize = 8.sp,
                                 fontWeight = FontWeight.Bold
                             ),
                             maxLines = 1
                         )
-                        if (peer.isSelf) {
-                            Spacer(GlanceModifier.width(5.dp))
-                            Box(
-                                modifier = GlanceModifier
-                                    .cornerRadius(999.dp)
-                                    .background(ColorProvider(Color(0xCC0A84FF)))
-                                    .padding(horizontal = 5.dp, vertical = 1.dp)
-                            ) {
-                                Text(
-                                    text = "YOU",
-                                    style = TextStyle(
-                                        color = ColorProvider(Color.White),
-                                        fontSize = 8.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                )
-                            }
-                        }
                     }
                 }
             }
@@ -383,7 +519,7 @@ private fun WidgetMemberCard(
                 modifier = GlanceModifier
                     .size(32.dp)
                     .cornerRadius(999.dp)
-                    .background(ColorProvider(Color(0x28FFFFFF)))
+                    .background(ColorProvider(Color(0x22FFFFFF)))
                     .clickable(actionStartActivity(overlayIntent))
             ) {
                 Image(
@@ -401,7 +537,7 @@ private fun WidgetMemberCard(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = GlanceModifier
                     .cornerRadius(999.dp)
-                    .background(ColorProvider(Color(0xFF0A84FF)))
+                    .background(ColorProvider(accentPrimary))
             ) {
                 // Left half: Default Sound Alert
                 Row(
@@ -505,7 +641,7 @@ private fun WidgetMemberCard(
                         Image(
                             provider = ImageProvider(R.drawable.ic_bell_active),
                             contentDescription = null,
-                            colorFilter = ColorFilter.tint(ColorProvider(Color(0xFF52ACFF))),
+                            colorFilter = ColorFilter.tint(ColorProvider(accentLight)),
                             modifier = GlanceModifier.size(12.dp)
                         )
                         Spacer(GlanceModifier.width(7.dp))
@@ -522,7 +658,7 @@ private fun WidgetMemberCard(
                         Text(
                             text = "Send",
                             style = TextStyle(
-                                color = ColorProvider(Color(0xFF52ACFF)),
+                                color = ColorProvider(accentLight),
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold
                             )
@@ -536,13 +672,18 @@ private fun WidgetMemberCard(
 }
 
 @Composable
-private fun WidgetRecentAlertsBar(recentAlerts: List<HistoryAlert>) {
+private fun WidgetRecentAlertsBar(
+    recentAlerts: List<HistoryAlert>,
+    cardBgColor: Color,
+    accentLight: Color,
+    compact: Boolean
+) {
     Column(
         modifier = GlanceModifier
             .fillMaxWidth()
             .cornerRadius(16.dp)
-            .background(ColorProvider(Color(0x16FFFFFF)))
-            .padding(horizontal = 10.dp, vertical = 7.dp)
+            .background(ColorProvider(cardBgColor))
+            .padding(horizontal = 10.dp, vertical = if (compact) 5.dp else 7.dp)
     ) {
         if (recentAlerts.isEmpty()) {
             Row(
@@ -615,7 +756,7 @@ private fun WidgetRecentAlertsBar(recentAlerts: List<HistoryAlert>) {
                         Image(
                             provider = ImageProvider(R.drawable.ic_replay),
                             contentDescription = "Replay alert",
-                            colorFilter = ColorFilter.tint(ColorProvider(Color(0xFF52ACFF))),
+                            colorFilter = ColorFilter.tint(ColorProvider(accentLight)),
                             modifier = GlanceModifier.size(12.dp)
                         )
                     }
@@ -668,7 +809,7 @@ class SendDefaultAlertAction : ActionCallback {
         val cfg = app.dataStore.loadConfig()
 
         if (isSelf) {
-            app.audioPlayback.playDefaultDing(cfg.settings.volume)
+            runCatching { app.audioPlayback.playDefaultDing(cfg.settings.volume) }
             app.dataStore.appendHistory(
                 HistoryAlert(
                     id = UUID.randomUUID().toString(),
@@ -687,7 +828,8 @@ class SendDefaultAlertAction : ActionCallback {
             targetAddr = peerAddr,
             targetPort = peerPort,
             senderId = cfg.selfPeer.peerId,
-            senderName = cfg.selfPeer.peerName
+            senderName = cfg.selfPeer.peerName,
+            houseId = cfg.house?.houseId
         )
         if (result.isSuccess) {
             app.dataStore.appendHistory(
@@ -732,7 +874,9 @@ class SendCustomAlertAction : ActionCallback {
             ?: return
 
         if (isSelf) {
-            app.audioPlayback.playAudioBytes(alert.audioData, alert.format.name.lowercase(), cfg.settings.volume)
+            runCatching {
+                app.audioPlayback.playAudioBytes(alert.audioData, alert.format.name.lowercase(), cfg.settings.volume)
+            }
             app.dataStore.appendHistory(
                 HistoryAlert(
                     id = UUID.randomUUID().toString(),
@@ -753,7 +897,8 @@ class SendCustomAlertAction : ActionCallback {
             targetPort = peerPort,
             senderId = cfg.selfPeer.peerId,
             senderName = cfg.selfPeer.peerName,
-            alert = alert
+            alert = alert,
+            houseId = cfg.house?.houseId
         )
         if (result.isSuccess) {
             app.dataStore.appendHistory(

@@ -4,6 +4,10 @@
 PLAN.md
 TODO.md
 NOTES.md
+errors.txt
+Improve*.jpeg
+Improve*.jpg
+Improve*.png
 *.local.md
 
 # ============================================================================
@@ -12,11 +16,13 @@ NOTES.md
 target/
 windows-widget/target/
 windows-widget/gen/
+release-assets/
 **/*.rs.bk
 *.pdb
 *.exe
 *.msi
 *.dll
+*.zip
 
 # ============================================================================
 # Node / Vite / TypeScript

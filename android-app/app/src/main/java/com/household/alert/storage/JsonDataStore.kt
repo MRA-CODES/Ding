@@ -65,12 +65,27 @@ class JsonDataStore(private val context: Context) {
         }
     }
 
+    private fun sanitizeHistory(rawList: List<HistoryAlert>): List<HistoryAlert> {
+        val seenIds = HashSet<String>(rawList.size)
+        return rawList.mapIndexed { idx, item ->
+            val cleanId = item.id.trim()
+            if (cleanId.isBlank() || !seenIds.add(cleanId)) {
+                val unique = "${cleanId.ifBlank { "alert" }}_${idx}_${item.timestamp.hashCode()}"
+                val resolved = if (seenIds.add(unique)) unique else UUID.randomUUID().toString()
+                item.copy(id = resolved)
+            } else {
+                item
+            }
+        }
+    }
+
     val historyFlow: Flow<List<HistoryAlert>> = context.dingDataStore.data.map { prefs ->
         val raw = prefs[KEY_HISTORY]
         if (raw.isNullOrBlank()) {
             emptyList()
         } else {
-            runCatching { json.decodeFromString<List<HistoryAlert>>(raw) }.getOrElse { emptyList() }
+            val decoded = runCatching { json.decodeFromString<List<HistoryAlert>>(raw) }.getOrElse { emptyList() }
+            sanitizeHistory(decoded)
         }
     }
 
@@ -216,15 +231,17 @@ class JsonDataStore(private val context: Context) {
     suspend fun updateAppearance(
         glassBlur: Float? = null,
         glassTransparency: Float? = null,
-        accentTint: String? = null
+        accentTint: String? = null,
+        widgetCompact: Boolean? = null
     ) {
         val current = loadConfig()
         saveConfig(
             current.copy(
                 settings = current.settings.copy(
-                    glassBlur = glassBlur?.coerceIn(0.2f, 1f) ?: current.settings.glassBlur,
-                    glassTransparency = glassTransparency?.coerceIn(0.25f, 1f) ?: current.settings.glassTransparency,
-                    accentTint = accentTint ?: current.settings.accentTint
+                    glassBlur = glassBlur?.coerceIn(0f, 1f) ?: current.settings.glassBlur,
+                    glassTransparency = glassTransparency?.coerceIn(0.15f, 0.92f) ?: current.settings.glassTransparency,
+                    accentTint = accentTint ?: current.settings.accentTint,
+                    widgetCompact = widgetCompact ?: current.settings.widgetCompact
                 )
             )
         )
@@ -232,14 +249,18 @@ class JsonDataStore(private val context: Context) {
 
     suspend fun updateBehaviorSettings(
         autoPlay: Boolean? = null,
-        muted: Boolean? = null
+        muted: Boolean? = null,
+        showNotifications: Boolean? = null,
+        showOfflineMembers: Boolean? = null
     ) {
         val current = loadConfig()
         saveConfig(
             current.copy(
                 settings = current.settings.copy(
                     autoPlay = autoPlay ?: current.settings.autoPlay,
-                    muted = muted ?: current.settings.muted
+                    muted = muted ?: current.settings.muted,
+                    showNotifications = showNotifications ?: current.settings.showNotifications,
+                    showOfflineMembers = showOfflineMembers ?: current.settings.showOfflineMembers
                 )
             )
         )
@@ -330,12 +351,27 @@ class JsonDataStore(private val context: Context) {
 
     suspend fun loadHistory(): List<HistoryAlert> {
         val raw = context.dingDataStore.data.first()[KEY_HISTORY] ?: return emptyList()
-        return runCatching { json.decodeFromString<List<HistoryAlert>>(raw) }.getOrElse { emptyList() }
+        val decoded = runCatching { json.decodeFromString<List<HistoryAlert>>(raw) }.getOrElse { emptyList() }
+        val sanitized = sanitizeHistory(decoded)
+        if (sanitized != decoded) {
+            context.dingDataStore.edit {
+                it[KEY_HISTORY] = json.encodeToString(
+                    kotlinx.serialization.builtins.ListSerializer(HistoryAlert.serializer()),
+                    sanitized
+                )
+            }
+        }
+        return sanitized
     }
 
     suspend fun appendHistory(alert: HistoryAlert) {
         val current = loadHistory().toMutableList()
-        current.add(0, alert)
+        val safeAlert = if (alert.id.isBlank() || current.any { it.id == alert.id }) {
+            alert.copy(id = UUID.randomUUID().toString())
+        } else {
+            alert
+        }
+        current.add(0, safeAlert)
         val trimmed = current.take(20)
         context.dingDataStore.edit {
             it[KEY_HISTORY] = json.encodeToString(

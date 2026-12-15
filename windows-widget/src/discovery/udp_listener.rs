@@ -197,10 +197,16 @@ impl DiscoveryService {
                 if *peer_id == cfg.self_peer.peer_id {
                     return;
                 }
-                // If we already belong to a house, ignore announcements from other houses.
-                // During onboarding (cfg.house is None), record all announced peers so user can join.
+                // If we already belong to a house, ignore announcements from other houses,
+                // and evict any previously known peer that moved to a different house.
                 if let Some(house) = &cfg.house {
                     if *house_id != house.house_id {
+                        if cfg.known_peers.contains_key(peer_id) {
+                            if let Ok(mut peers) = known_peers.lock() {
+                                peers.remove(peer_id);
+                            }
+                            message_handler.handle_peer_left(*peer_id).await;
+                        }
                         return;
                     }
                 }
@@ -296,6 +302,38 @@ impl DiscoveryService {
     
     pub async fn announce(&self) -> Result<()> {
         Self::announce_static(&self.socket, &self.config).await
+    }
+
+    pub async fn send_goodbye(&self) -> Result<()> {
+        let cfg = self.config.load()?;
+        let Some(house) = cfg.house else { return Ok(()) };
+        let goodbye = DiscoveryMessage::Goodbye {
+            house_id: house.house_id,
+            peer_id: cfg.self_peer.peer_id,
+            timestamp: Utc::now(),
+        };
+        let bytes = goodbye.to_bytes()?;
+        if let Ok(socket_guard) = self.socket.lock() {
+            if let Some(sock) = socket_guard.as_ref() {
+                if let Ok(Some(broadcast_addr)) = (DISCOVERY_BROADCAST_ADDR, DISCOVERY_PORT)
+                    .to_socket_addrs()
+                    .map(|mut it| it.next())
+                {
+                    let _ = sock.send_to(&bytes, broadcast_addr);
+                }
+                if let Ok(IpAddr::V4(ipv4)) = local_ip_address::local_ip() {
+                    let subnet_broadcast = Ipv4Addr::new(
+                        ipv4.octets()[0],
+                        ipv4.octets()[1],
+                        ipv4.octets()[2],
+                        255,
+                    );
+                    let subnet_addr: SocketAddr = (subnet_broadcast, DISCOVERY_PORT).into();
+                    let _ = sock.send_to(&bytes, subnet_addr);
+                }
+            }
+        }
+        Ok(())
     }
     
     async fn announce_static(socket: &Arc<Mutex<Option<UdpSocket>>>, config: &Arc<ConfigStore>) -> Result<()> {

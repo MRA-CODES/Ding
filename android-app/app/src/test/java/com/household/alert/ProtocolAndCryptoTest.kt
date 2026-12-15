@@ -43,15 +43,18 @@ class ProtocolAndCryptoTest {
             format = AudioFormat.WAV,
             senderId = "peer-1",
             senderName = "Phone",
+            houseId = "550e8400-e29b-41d4-a716-446655440000",
             timestamp = "2026-12-14T21:00:00Z",
             nonce = "n1"
         )
         val encoded = json.encodeToString(WsMessage.serializer(), alert)
         assertTrue(encoded.contains("\"type\":\"alert\""))
+        assertTrue(encoded.contains("\"house_id\":\"550e8400-e29b-41d4-a716-446655440000\""))
         assertTrue(encoded.contains("[0,127,128,255]"))
 
         val decoded = json.decodeFromString(WsMessage.serializer(), encoded) as WsMessage.Alert
         assertArrayEquals(raw, decoded.audioData)
+        assertEquals("550e8400-e29b-41d4-a716-446655440000", decoded.houseId)
     }
 
     @Test

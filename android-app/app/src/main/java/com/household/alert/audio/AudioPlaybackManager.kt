@@ -23,16 +23,20 @@ import kotlin.math.sin
 class AudioPlaybackManager(private val context: Context) {
 
     suspend fun playDefaultDing(volume: Float = 0.85f) {
-        val wavBytes = generateDingWav()
-        playWavOrMediaBytes(wavBytes, "wav", volume)
+        runCatching {
+            val wavBytes = generateDingWav()
+            playWavOrMediaBytes(wavBytes, "wav", volume)
+        }
     }
 
     suspend fun playAudioBytes(bytes: ByteArray, format: String = "wav", volume: Float = 0.85f) {
-        if (bytes.isEmpty()) {
-            playDefaultDing(volume)
-            return
+        runCatching {
+            if (bytes.isEmpty()) {
+                playDefaultDing(volume)
+                return
+            }
+            playWavOrMediaBytes(bytes, format, volume)
         }
-        playWavOrMediaBytes(bytes, format, volume)
     }
 
     private suspend fun playWavOrMediaBytes(bytes: ByteArray, format: String, volume: Float) =
@@ -59,6 +63,9 @@ class AudioPlaybackManager(private val context: Context) {
         val channels = header.getShort(22).toInt()
         val sampleRate = header.getInt(24)
         val bitsPerSample = header.getShort(34).toInt()
+        if (channels !in 1..2 || sampleRate !in 8000..192_000 || (bitsPerSample != 8 && bitsPerSample != 16)) {
+            return
+        }
 
         // Find "data" chunk offset safely
         var dataOffset = 12
@@ -67,12 +74,15 @@ class AudioPlaybackManager(private val context: Context) {
             val chunkId = String(wavBytes, dataOffset, 4, Charsets.US_ASCII)
             val chunkLen = ByteBuffer.wrap(wavBytes, dataOffset + 4, 4)
                 .order(ByteOrder.LITTLE_ENDIAN).int
+            if (chunkLen < 0) break
             if (chunkId == "data") {
                 dataOffset += 8
                 dataSize = minOf(chunkLen, wavBytes.size - dataOffset)
                 break
             }
-            dataOffset += 8 + chunkLen
+            val nextOffset = dataOffset.toLong() + 8L + chunkLen.toLong()
+            if (nextOffset > wavBytes.size.toLong() || nextOffset <= dataOffset.toLong()) break
+            dataOffset = nextOffset.toInt()
         }
         if (dataSize <= 0) return
 
@@ -80,23 +90,30 @@ class AudioPlaybackManager(private val context: Context) {
         val encoding = if (bitsPerSample == 8) AudioFormat.ENCODING_PCM_8BIT else AudioFormat.ENCODING_PCM_16BIT
 
         val minBuf = AudioTrack.getMinBufferSize(sampleRate, channelMask, encoding).coerceAtLeast(4096)
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_EVENT)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setSampleRate(sampleRate)
-                    .setChannelMask(channelMask)
-                    .setEncoding(encoding)
-                    .build()
-            )
-            .setBufferSizeInBytes(maxOf(minBuf, dataSize))
-            .setTransferMode(AudioTrack.MODE_STATIC)
-            .build()
+        val track = runCatching {
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION_EVENT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(channelMask)
+                        .setEncoding(encoding)
+                        .build()
+                )
+                .setBufferSizeInBytes(maxOf(minBuf, dataSize))
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .build()
+        }.getOrNull() ?: return
+
+        if (track.state != AudioTrack.STATE_INITIALIZED) {
+            runCatching { track.release() }
+            return
+        }
 
         try {
             track.write(wavBytes, dataOffset, dataSize)
@@ -105,6 +122,8 @@ class AudioPlaybackManager(private val context: Context) {
             val durationMs = ((dataSize.toLong() * 1000L) /
                 (sampleRate * channels * (bitsPerSample / 8).coerceAtLeast(1))).coerceIn(50L, 15_000L)
             Thread.sleep(durationMs + 40L)
+        } catch (_: Throwable) {
+            // Avoid unhandled exceptions crashing caller coroutine
         } finally {
             runCatching { track.stop() }
             runCatching { track.release() }
@@ -137,6 +156,8 @@ class AudioPlaybackManager(private val context: Context) {
             }
             player.start()
             synchronized(lock) { lock.wait(15_000L) }
+        } catch (_: Throwable) {
+            // Ignore malformed media errors cleanly
         } finally {
             runCatching { player.release() }
             runCatching { tempFile.delete() }

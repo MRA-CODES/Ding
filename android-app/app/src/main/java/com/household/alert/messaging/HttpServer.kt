@@ -240,20 +240,31 @@ class HttpServer(
 
     private suspend fun handleIncomingMessage(msg: WsMessage) {
         val cfg = dataStore.loadConfig()
+        val house = cfg.house ?: return
         val volume = cfg.settings.volume
         val shouldPlay = cfg.settings.autoPlay && !cfg.settings.muted && volume > 0f
 
         when (msg) {
             is WsMessage.Alert -> {
+                if (msg.houseId != null && !msg.houseId.equals(house.houseId, ignoreCase = true)) {
+                    Log.w(TAG, "Ignoring alert from mismatched house ${msg.houseId}")
+                    return
+                }
+                if (msg.senderId != cfg.selfPeer.peerId && !cfg.knownPeers.containsKey(msg.senderId)) {
+                    Log.w(TAG, "Ignoring alert from non-member peer ${msg.senderId}")
+                    return
+                }
                 if (shouldPlay) {
-                    if (msg.audioData.isEmpty()) {
-                        audioPlayback.playDefaultDing(volume)
-                    } else {
-                        audioPlayback.playAudioBytes(msg.audioData, msg.format.name.lowercase(), volume)
+                    runCatching {
+                        if (msg.audioData.isEmpty()) {
+                            audioPlayback.playDefaultDing(volume)
+                        } else {
+                            audioPlayback.playAudioBytes(msg.audioData, msg.format.name.lowercase(), volume)
+                        }
                     }
                 }
                 val historyItem = HistoryAlert(
-                    id = msg.alertId.ifBlank { UUID.randomUUID().toString() },
+                    id = UUID.randomUUID().toString(),
                     senderId = msg.senderId,
                     senderName = msg.senderName,
                     type = "sound",
@@ -266,11 +277,21 @@ class HttpServer(
             }
 
             is WsMessage.VoiceClip -> {
+                if (msg.houseId != null && !msg.houseId.equals(house.houseId, ignoreCase = true)) {
+                    Log.w(TAG, "Ignoring voice clip from mismatched house ${msg.houseId}")
+                    return
+                }
+                if (msg.senderId != cfg.selfPeer.peerId && !cfg.knownPeers.containsKey(msg.senderId)) {
+                    Log.w(TAG, "Ignoring voice clip from non-member peer ${msg.senderId}")
+                    return
+                }
                 if (shouldPlay && msg.audioData.isNotEmpty()) {
-                    audioPlayback.playAudioBytes(msg.audioData, msg.format.name.lowercase(), volume)
+                    runCatching {
+                        audioPlayback.playAudioBytes(msg.audioData, msg.format.name.lowercase(), volume)
+                    }
                 }
                 val historyItem = HistoryAlert(
-                    id = msg.clipId.ifBlank { UUID.randomUUID().toString() },
+                    id = UUID.randomUUID().toString(),
                     senderId = msg.senderId,
                     senderName = msg.senderName,
                     type = "voice",

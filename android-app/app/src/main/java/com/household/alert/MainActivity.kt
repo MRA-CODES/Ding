@@ -50,8 +50,6 @@ class MainActivity : ComponentActivity() {
             val state by viewModel.uiState.collectAsStateWithLifecycle()
 
             LiquidGlassTheme(
-                glassBlur = state.glassBlur,
-                glassTransparency = state.glassTransparency,
                 accentTint = state.accentTint
             ) {
                 var selectedTab by remember { mutableStateOf(MainNavTab.HOME) }
@@ -127,11 +125,16 @@ class MainActivity : ComponentActivity() {
                                                 onRenameHouse = { newHouse -> viewModel.renameHouse(newHouse) },
                                                 onVolumeChange = { vol -> viewModel.setVolume(vol) },
                                                 onTestSound = { viewModel.testSound() },
-                                                onBehaviorChange = { autoPlay, muted ->
-                                                    viewModel.updateBehaviorSettings(autoPlay = autoPlay, muted = muted)
+                                                onBehaviorChange = { autoPlay, muted, showNotifs, showOffline ->
+                                                    viewModel.updateBehaviorSettings(
+                                                        autoPlay = autoPlay,
+                                                        muted = muted,
+                                                        showNotifications = showNotifs,
+                                                        showOfflineMembers = showOffline
+                                                    )
                                                 },
-                                                onGlassAppearanceChange = { blur, transp, accent ->
-                                                    viewModel.updateAppearance(blur, transp, accent)
+                                                onWidgetGlassChange = { blur, transp, accent, compact ->
+                                                    viewModel.updateAppearance(blur, transp, accent, compact)
                                                 },
                                                 onChangePin = { newPin -> viewModel.changePin(newPin) },
                                                 onRefreshPeers = { viewModel.refreshPeers() },
