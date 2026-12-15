@@ -413,7 +413,10 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
         val (wavBytes, durationMs) = audioRecorder.stopRecording()
         localTransient.update { it.copy(recordingPeerId = null) }
 
-        if (wavBytes.size <= 44) return
+        if (wavBytes.size <= 44) {
+            localTransient.update { it.copy(statusBanner = "Hold mic to record a voice note", error = null) }
+            return
+        }
 
         viewModelScope.launch {
             val cfg = dataStore.loadConfig()

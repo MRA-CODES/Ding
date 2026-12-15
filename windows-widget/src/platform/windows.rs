@@ -6,27 +6,17 @@ use tracing::{debug, warn};
 pub fn apply_rounded_corners(window: &WebviewWindow) -> Result<(), String> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
-        DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWM_WINDOW_CORNER_PREFERENCE,
-        DWMWCP_ROUND,
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWM_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     };
 
     let hwnd = window.hwnd().map_err(|e| e.to_string())?;
     let preference: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND; // 2
     let border_none: u32 = DWMWA_COLOR_NONE;
-    let ncrp_disabled: i32 = DWMNCRP_DISABLED.0;
 
     let _ = window.set_shadow(false);
 
     unsafe {
-        // Disable DWM non-client border/shadow rendering completely so no 1px outer box or top hairline draws
-        let _ = DwmSetWindowAttribute(
-            HWND(hwnd.0 as _),
-            DWMWA_NCRENDERING_POLICY,
-            &ncrp_disabled as *const i32 as *const c_void,
-            std::mem::size_of::<i32>() as u32,
-        );
-
         DwmSetWindowAttribute(
             HWND(hwnd.0 as _),
             DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -35,7 +25,7 @@ pub fn apply_rounded_corners(window: &WebviewWindow) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
 
-        // Also suppress Windows 11's outer DWM frame border color
+        // Suppress Windows 11's 1px outer DWM frame border without disabling DWM composition
         let _ = DwmSetWindowAttribute(
             HWND(hwnd.0 as _),
             DWMWA_BORDER_COLOR,
@@ -44,46 +34,118 @@ pub fn apply_rounded_corners(window: &WebviewWindow) -> Result<(), String> {
         );
     }
 
-    debug!("Applied DWMNCRP_DISABLED, DWMWCP_ROUND, and DWMWA_COLOR_NONE");
+    debug!("Applied DWMWCP_ROUND and DWMWA_COLOR_NONE");
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+static ORIG_WNDPROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn widget_wnd_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::{LPARAM, LRESULT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, WNDPROC, WM_NCACTIVATE, WM_NCCALCSIZE,
+        WM_NCLBUTTONDBLCLK, WM_NCPAINT,
+    };
+    const WM_SYNCPAINT: u32 = 0x0088;
+    const HTCAPTION: usize = 2;
+
+    match msg {
+        // Zero non-client insets: entire window rect is client area
+        WM_NCCALCSIZE => return LRESULT(0),
+        // Never allow Windows/uxtheme to paint a non-client caption or thick frame border
+        WM_NCPAINT | WM_SYNCPAINT => return LRESULT(0),
+        // Pass lParam = -1 so DefWindowProcW updates activation without repainting non-client chrome
+        WM_NCACTIVATE => {
+            let orig = ORIG_WNDPROC.load(std::sync::atomic::Ordering::Acquire);
+            if orig != 0 {
+                let proc_fn: WNDPROC = std::mem::transmute(orig);
+                return CallWindowProcW(proc_fn, hwnd, msg, wparam, LPARAM(-1));
+            }
+            return DefWindowProcW(hwnd, msg, wparam, LPARAM(-1));
+        }
+        // Ignore double-click on header drag region so widget never attempts to maximize
+        WM_NCLBUTTONDBLCLK if wparam.0 == HTCAPTION => return LRESULT(0),
+        _ => {}
+    }
+
+    let orig = ORIG_WNDPROC.load(std::sync::atomic::Ordering::Acquire);
+    if orig != 0 {
+        let proc_fn: WNDPROC = std::mem::transmute(orig);
+        CallWindowProcW(proc_fn, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn apply_clean_window_styles(hwnd: windows::Win32::Foundation::HWND, to_bottom: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
+        GWLP_WNDPROC, HWND_BOTTOM, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE,
+        WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+        WS_SYSMENU,
+    };
+
+    // Install non-client suppression subclass once so Windows never draws a titlebar or border
+    let current_proc = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+    let hook_addr = widget_wnd_proc as *const () as isize;
+    if current_proc != hook_addr && ORIG_WNDPROC.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, hook_addr);
+        if prev != 0 && prev != hook_addr {
+            ORIG_WNDPROC.store(prev, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    // Strip caption/border/dlgframe/sysmenu/min/max boxes while keeping WS_THICKFRAME for drag resize
+    let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    let new_style = style
+        & !(WS_MAXIMIZEBOX.0 as isize)
+        & !(WS_MINIMIZEBOX.0 as isize)
+        & !(WS_CAPTION.0 as isize)
+        & !(WS_SYSMENU.0 as isize)
+        & !(WS_BORDER.0 as isize)
+        & !(WS_DLGFRAME.0 as isize);
+    SetWindowLongPtrW(hwnd, GWL_STYLE, new_style);
+
+    // Add WS_EX_TOOLWINDOW and strip window/client edges & WS_EX_APPWINDOW
+    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    let new_ex_style = (ex_style | (WS_EX_TOOLWINDOW.0 as isize))
+        & !(WS_EX_APPWINDOW.0 as isize)
+        & !(WS_EX_WINDOWEDGE.0 as isize)
+        & !(WS_EX_CLIENTEDGE.0 as isize)
+        & !(WS_EX_DLGMODALFRAME.0 as isize);
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
+
+    let (insert_after, flags) = if to_bottom {
+        (HWND_BOTTOM, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+    } else {
+        (
+            HWND_BOTTOM,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        )
+    };
+    let _ = SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, flags);
 }
 
 #[cfg(target_os = "windows")]
 pub fn configure_desktop_widget_styles(window: &WebviewWindow) -> Result<(), String> {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
-        HWND_BOTTOM, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_APPWINDOW,
-        WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    };
 
     let raw_hwnd = window.hwnd().map_err(|e| e.to_string())?;
     let hwnd = HWND(raw_hwnd.0 as _);
-
     unsafe {
-        // Remove maximize/minimize boxes so double-clicking header never maximizes
-        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        let new_style = style & !(WS_MAXIMIZEBOX.0 as isize) & !(WS_MINIMIZEBOX.0 as isize);
-        SetWindowLongPtrW(hwnd, GWL_STYLE, new_style);
-
-        // Add WS_EX_TOOLWINDOW and remove WS_EX_APPWINDOW (hides from Alt+Tab & taskbar)
-        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let new_ex_style = (ex_style | (WS_EX_TOOLWINDOW.0 as isize)) & !(WS_EX_APPWINDOW.0 as isize);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
-
-        // Apply style changes and pin window to bottom Z-order on the desktop
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_BOTTOM,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
+        apply_clean_window_styles(hwnd, true);
     }
 
-    debug!("Configured Win32 desktop widget styles (WS_EX_TOOLWINDOW, no maximize, HWND_BOTTOM)");
+    debug!("Configured Win32 desktop widget styles & WndProc non-client suppression");
     Ok(())
 }
 
@@ -152,6 +214,8 @@ pub fn set_widget_always_on_top(window: &WebviewWindow, always_on_top: bool) {
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                     );
                 }
+                // Re-apply clean styles in case tao's set_always_on_top diff reset GWL_STYLE/GWL_EXSTYLE
+                apply_clean_window_styles(hwnd, !always_on_top);
             }
         }
     }

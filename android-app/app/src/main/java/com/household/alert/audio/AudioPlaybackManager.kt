@@ -94,8 +94,8 @@ class AudioPlaybackManager(private val context: Context) {
             AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_NOTIFICATION_EVENT)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                         .build()
                 )
                 .setAudioFormat(
@@ -105,25 +105,38 @@ class AudioPlaybackManager(private val context: Context) {
                         .setEncoding(encoding)
                         .build()
                 )
-                .setBufferSizeInBytes(maxOf(minBuf, dataSize))
-                .setTransferMode(AudioTrack.MODE_STATIC)
+                .setBufferSizeInBytes(minBuf * 2)
+                .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
-        }.getOrNull() ?: return
+        }.getOrNull()
 
-        if (track.state != AudioTrack.STATE_INITIALIZED) {
-            runCatching { track.release() }
+        if (track == null || track.state != AudioTrack.STATE_INITIALIZED) {
+            runCatching { track?.release() }
+            playViaMediaPlayer(wavBytes, "wav", volume)
             return
         }
 
         try {
-            track.write(wavBytes, dataOffset, dataSize)
             track.setVolume(volume)
             track.play()
-            val durationMs = ((dataSize.toLong() * 1000L) /
-                (sampleRate * channels * (bitsPerSample / 8).coerceAtLeast(1))).coerceIn(50L, 15_000L)
-            Thread.sleep(durationMs + 40L)
+            var writtenTotal = 0
+            var pos = dataOffset
+            val end = dataOffset + dataSize
+            while (pos < end) {
+                val chunk = minOf(minBuf, end - pos)
+                val written = track.write(wavBytes, pos, chunk, AudioTrack.WRITE_BLOCKING)
+                if (written <= 0) break
+                writtenTotal += written
+                pos += written
+            }
+            if (writtenTotal <= 0) {
+                playViaMediaPlayer(wavBytes, "wav", volume)
+            } else {
+                // Allow trailing buffered audio frames to drain before stopping
+                Thread.sleep(160L)
+            }
         } catch (_: Throwable) {
-            // Avoid unhandled exceptions crashing caller coroutine
+            playViaMediaPlayer(wavBytes, "wav", volume)
         } finally {
             runCatching { track.stop() }
             runCatching { track.release() }
@@ -138,9 +151,9 @@ class AudioPlaybackManager(private val context: Context) {
             tempFile.writeBytes(bytes)
             player.setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_EVENT)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .setLegacyStreamType(AudioManager.STREAM_NOTIFICATION)
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .setLegacyStreamType(AudioManager.STREAM_MUSIC)
                     .build()
             )
             player.setDataSource(tempFile.absolutePath)

@@ -11,10 +11,15 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.util.Base64
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.glance.ColorFilter
 import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
@@ -32,8 +37,10 @@ import androidx.glance.appwidget.cornerRadius
 import androidx.glance.appwidget.lazy.LazyColumn
 import androidx.glance.appwidget.lazy.items
 import androidx.glance.appwidget.provideContent
+import androidx.glance.appwidget.state.updateAppWidgetState
 import androidx.glance.appwidget.updateAll
 import androidx.glance.background
+import androidx.glance.currentState
 import androidx.glance.layout.Alignment
 import androidx.glance.layout.Box
 import androidx.glance.layout.Column
@@ -46,6 +53,8 @@ import androidx.glance.layout.height
 import androidx.glance.layout.padding
 import androidx.glance.layout.size
 import androidx.glance.layout.width
+import androidx.glance.state.GlanceStateDefinition
+import androidx.glance.state.PreferencesGlanceStateDefinition
 import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
 import androidx.glance.text.TextStyle
@@ -80,6 +89,8 @@ import kotlin.math.roundToInt
  */
 class DingGlanceWidget : GlanceAppWidget() {
 
+    override val stateDefinition: GlanceStateDefinition<*> = PreferencesGlanceStateDefinition
+
     companion object {
         val KEY_PEER_ID = ActionParameters.Key<String>("peer_id")
         val KEY_PEER_ADDR = ActionParameters.Key<String>("peer_addr")
@@ -89,6 +100,7 @@ class DingGlanceWidget : GlanceAppWidget() {
         val KEY_ALERT_ID = ActionParameters.Key<String>("alert_id")
         val KEY_CUSTOM_ALERT_ID = ActionParameters.Key<String>("custom_alert_id")
         val KEY_CUSTOM_ALERT_NAME = ActionParameters.Key<String>("custom_alert_name")
+        val PREF_EXPANDED_PEER_ID = stringPreferencesKey("widget_expanded_peer_id")
 
         suspend fun refreshAll(context: Context) {
             runCatching { DingGlanceWidget().updateAll(context) }
@@ -97,61 +109,70 @@ class DingGlanceWidget : GlanceAppWidget() {
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val app = context.applicationContext as DingApplication
-        val config = app.dataStore.loadConfig()
-        val history = app.dataStore.loadHistory()
-        val expandedPeerId = app.dataStore.getWidgetExpandedPeerId()
-        val livePeers = app.discoveryService.getDiscoveredPeersSnapshot().associateBy { it.peerId }
-
-        val members = buildList {
-            // Self card first so user can always self-test from widget
-            add(
-                WidgetPeerItem(
-                    peerId = config.selfPeer.peerId,
-                    peerName = config.selfPeer.peerName,
-                    peerType = PeerType.ANDROID,
-                    isOnline = true,
-                    isSelf = true,
-                    apiAddr = app.discoveryService.getLocalIpv4Address(),
-                    apiPort = config.selfPeer.apiPort
-                )
-            )
-            config.knownPeers.values.forEach { p ->
-                val live = livePeers[p.peerId]
-                add(
-                    WidgetPeerItem(
-                        peerId = p.peerId,
-                        peerName = p.peerName,
-                        peerType = p.peerType,
-                        isOnline = live != null,
-                        isSelf = false,
-                        apiAddr = live?.apiAddr ?: p.apiAddr,
-                        apiPort = live?.apiPort ?: p.apiPort
-                    )
-                )
-            }
-        }
-
-        // Combine user custom alerts + built-in presets (Dinner Ready, Come Here, Urgent)
-        val userAlertItems = config.customAlerts.values.map {
-            WidgetCustomAlertItem(id = it.id, name = it.name)
-        }
-        val userNames = userAlertItems.map { it.name.lowercase() }.toSet()
-        val presetItems = AudioPlaybackManager.BUILT_IN_PRESETS
-            .filter { it.name.lowercase() !in userNames }
-            .map { WidgetCustomAlertItem(id = it.id, name = it.name) }
-        val customAlertList = userAlertItems + presetItems
-
-        val accent = AccentPreset.fromId(config.settings.accentTint)
-        val darkness = config.settings.glassTransparency.coerceIn(0.15f, 0.92f)
-        val frost = config.settings.glassBlur.coerceIn(0f, 1f)
-        val compact = config.settings.widgetCompact
-        val backdropBitmap = renderLiquidGlassBackdrop(
-            darkness = darkness,
-            frost = frost,
-            accentColor = accent.primary.toArgb()
-        )
+        val initialConfig = app.dataStore.loadConfig()
+        val initialHistory = app.dataStore.loadHistory()
+        val initialLivePeers = app.discoveryService.getDiscoveredPeersSnapshot()
 
         provideContent {
+            val prefs = currentState<Preferences>()
+            val expandedPeerId = prefs[PREF_EXPANDED_PEER_ID]
+            val config by app.dataStore.configFlow.collectAsState(initial = initialConfig)
+            val history by app.dataStore.historyFlow.collectAsState(initial = initialHistory)
+            val livePeerList by app.discoveryService.discoveredPeers.collectAsState(initial = initialLivePeers)
+            val livePeers = livePeerList.associateBy { it.peerId }
+
+            val members = buildList {
+                // Self card first so user can always self-test from widget
+                add(
+                    WidgetPeerItem(
+                        peerId = config.selfPeer.peerId,
+                        peerName = config.selfPeer.peerName,
+                        peerType = PeerType.ANDROID,
+                        isOnline = true,
+                        isSelf = true,
+                        apiAddr = app.discoveryService.getLocalIpv4Address(),
+                        apiPort = config.selfPeer.apiPort
+                    )
+                )
+                config.knownPeers.values.forEach { p ->
+                    val live = livePeers[p.peerId]
+                    add(
+                        WidgetPeerItem(
+                            peerId = p.peerId,
+                            peerName = p.peerName,
+                            peerType = p.peerType,
+                            isOnline = live != null,
+                            isSelf = false,
+                            apiAddr = live?.apiAddr ?: p.apiAddr,
+                            apiPort = live?.apiPort ?: p.apiPort
+                        )
+                    )
+                }
+            }
+
+            // Combine user custom alerts + built-in presets (Dinner Ready, Come Here, Urgent)
+            val userAlertItems = config.customAlerts.values.map {
+                WidgetCustomAlertItem(id = it.id, name = it.name)
+            }
+            val userNames = userAlertItems.map { it.name.lowercase() }.toSet()
+            val presetItems = AudioPlaybackManager.BUILT_IN_PRESETS
+                .filter { it.name.lowercase() !in userNames }
+                .map { WidgetCustomAlertItem(id = it.id, name = it.name) }
+            val customAlertList = userAlertItems + presetItems
+
+            val accent = AccentPreset.fromId(config.settings.accentTint)
+            val darkness = config.settings.glassTransparency.coerceIn(0.15f, 0.92f)
+            val frost = config.settings.glassBlur.coerceIn(0f, 1f)
+            val compact = config.settings.widgetCompact
+            val accentPrimaryArgb = accent.primary.toArgb()
+            val backdropBitmap = remember(darkness, frost, accentPrimaryArgb) {
+                renderLiquidGlassBackdrop(
+                    darkness = darkness,
+                    frost = frost,
+                    accentColor = accentPrimaryArgb
+                )
+            }
+
             WidgetContent(
                 context = context,
                 houseName = config.house?.houseName,
@@ -175,9 +196,10 @@ private fun renderLiquidGlassBackdrop(
     frost: Float,
     accentColor: Int
 ): Bitmap {
-    val width = 600
-    val height = 750
-    val corner = 54f
+    // Keep ARGB_8888 bitmap compact (~288 KB) so RemoteViews stays well under Android's 1 MB Binder IPC cap
+    val width = 240
+    val height = 300
+    val corner = 22f
     val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bitmap)
     val rect = RectF(1.5f, 1.5f, width - 1.5f, height - 1.5f)
@@ -239,7 +261,7 @@ private fun renderLiquidGlassBackdrop(
     val rimEnd = (26 + frost * 44f).roundToInt().coerceIn(22, 84)
     val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 2.6f
+        strokeWidth = 1.4f
         shader = LinearGradient(
             0f, 0f, width.toFloat(), height.toFloat(),
             intArrayOf(
@@ -585,12 +607,13 @@ private fun WidgetMemberCard(
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = GlanceModifier
+                        .width(34.dp)
+                        .height(30.dp)
                         .clickable(
                             actionRunCallback<ToggleMemberAlertsAction>(
                                 actionParametersOf(DingGlanceWidget.KEY_PEER_ID to peer.peerId)
                             )
                         )
-                        .padding(start = 5.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)
                 ) {
                     Image(
                         provider = ImageProvider(
@@ -598,7 +621,7 @@ private fun WidgetMemberCard(
                         ),
                         contentDescription = "Toggle custom alerts",
                         colorFilter = ColorFilter.tint(ColorProvider(Color.White)),
-                        modifier = GlanceModifier.size(15.dp)
+                        modifier = GlanceModifier.size(16.dp)
                     )
                 }
             }
@@ -787,9 +810,17 @@ class ToggleMemberAlertsAction : ActionCallback {
         parameters: ActionParameters
     ) {
         val peerId = parameters[DingGlanceWidget.KEY_PEER_ID] ?: return
-        val app = context.applicationContext as DingApplication
-        app.dataStore.toggleWidgetExpandedPeerId(peerId)
-        DingGlanceWidget.refreshAll(context)
+        updateAppWidgetState(context, PreferencesGlanceStateDefinition, glanceId) { prefs ->
+            prefs.toMutablePreferences().apply {
+                val current = this[DingGlanceWidget.PREF_EXPANDED_PEER_ID]
+                if (current == peerId) {
+                    remove(DingGlanceWidget.PREF_EXPANDED_PEER_ID)
+                } else {
+                    this[DingGlanceWidget.PREF_EXPANDED_PEER_ID] = peerId
+                }
+            }
+        }
+        DingGlanceWidget().update(context, glanceId)
     }
 }
 
@@ -887,7 +918,12 @@ class SendCustomAlertAction : ActionCallback {
                     audioData = Base64.encodeToString(alert.audioData, Base64.NO_WRAP)
                 )
             )
-            DingGlanceWidget.refreshAll(context)
+            updateAppWidgetState(context, PreferencesGlanceStateDefinition, glanceId) { prefs ->
+                prefs.toMutablePreferences().apply {
+                    remove(DingGlanceWidget.PREF_EXPANDED_PEER_ID)
+                }
+            }
+            DingGlanceWidget().update(context, glanceId)
             return
         }
 
@@ -911,7 +947,12 @@ class SendCustomAlertAction : ActionCallback {
                     audioData = Base64.encodeToString(alert.audioData, Base64.NO_WRAP)
                 )
             )
-            DingGlanceWidget.refreshAll(context)
+            updateAppWidgetState(context, PreferencesGlanceStateDefinition, glanceId) { prefs ->
+                prefs.toMutablePreferences().apply {
+                    remove(DingGlanceWidget.PREF_EXPANDED_PEER_ID)
+                }
+            }
+            DingGlanceWidget().update(context, glanceId)
         }
     }
 }

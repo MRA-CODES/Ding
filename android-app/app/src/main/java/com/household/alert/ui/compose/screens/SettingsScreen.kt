@@ -201,9 +201,9 @@ fun SettingsScreen(
             Slider(
                 value = blur,
                 valueRange = 0f..1f,
-                onValueChange = {
-                    blur = it
-                    onWidgetGlassChange(it, transparency, state.accentTint, state.widgetCompact)
+                onValueChange = { blur = it },
+                onValueChangeFinished = {
+                    onWidgetGlassChange(blur, transparency, state.accentTint, state.widgetCompact)
                 },
                 colors = SliderDefaults.colors(
                     thumbColor = style.accent.light,
@@ -219,9 +219,9 @@ fun SettingsScreen(
             Slider(
                 value = transparency,
                 valueRange = 0.15f..0.92f,
-                onValueChange = {
-                    transparency = it
-                    onWidgetGlassChange(blur, it, state.accentTint, state.widgetCompact)
+                onValueChange = { transparency = it },
+                onValueChangeFinished = {
+                    onWidgetGlassChange(blur, transparency, state.accentTint, state.widgetCompact)
                 },
                 colors = SliderDefaults.colors(
                     thumbColor = style.accent.light,
@@ -369,10 +369,8 @@ fun SettingsScreen(
             }
             Slider(
                 value = volume,
-                onValueChange = {
-                    volume = it
-                    onVolumeChange(it)
-                },
+                onValueChange = { volume = it },
+                onValueChangeFinished = { onVolumeChange(volume) },
                 colors = SliderDefaults.colors(
                     thumbColor = style.accent.light,
                     activeTrackColor = style.accent.primary
