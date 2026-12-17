@@ -102,8 +102,11 @@ enum class AccentPreset(
 data class GlassStyle(
     val blurIntensity: Float = 0.78f,
     val transparency: Float = 0.72f,
-    val accent: AccentPreset = AccentPreset.BLUE
-)
+    val accent: AccentPreset = AccentPreset.BLUE,
+    val glassStyle: String = "frosted"
+) {
+    val isClearGlow: Boolean get() = glassStyle == "clear_glow"
+}
 
 val LocalGlassStyle = staticCompositionLocalOf { GlassStyle() }
 
@@ -159,14 +162,16 @@ fun LiquidGlassTheme(
     glassBlur: Float = 0.78f,
     glassTransparency: Float = 0.72f,
     accentTint: String = "blue",
+    glassStyle: String = "frosted",
     content: @Composable () -> Unit
 ) {
     val accent = AccentPreset.fromId(accentTint)
-    val style = remember(glassBlur, glassTransparency, accent) {
+    val style = remember(glassBlur, glassTransparency, accent, glassStyle) {
         GlassStyle(
             blurIntensity = glassBlur.coerceIn(0.2f, 1f),
             transparency = glassTransparency.coerceIn(0.25f, 1f),
-            accent = accent
+            accent = accent,
+            glassStyle = if (glassStyle == "clear_glow") "clear_glow" else "frosted"
         )
     }
 
@@ -236,48 +241,117 @@ fun Modifier.liquidGlassSurface(
     strong: Boolean = false
 ): Modifier = composed {
     val style = LocalGlassStyle.current
-    val shape = RoundedCornerShape(cornerRadius)
-    val baseAlpha = if (strong) {
-        0.13f + (1f - style.transparency) * 0.14f
-    } else {
-        0.07f + (1f - style.transparency) * 0.08f
+    val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
+    val isClearGlow = style.isClearGlow
+
+    val bgBrush = remember(style.transparency, strong, isClearGlow, style.accent) {
+        if (isClearGlow) {
+            val sheenTop = if (strong) 0.11f else 0.06f
+            val sheenMid = if (strong) 0.04f else 0.02f
+            Brush.linearGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = sheenTop),
+                    style.accent.light.copy(alpha = sheenMid),
+                    Color.White.copy(alpha = 0.01f),
+                    style.accent.primary.copy(alpha = sheenMid * 0.8f)
+                ),
+                start = Offset.Zero,
+                end = Offset(720f, 720f)
+            )
+        } else {
+            val baseAlpha = if (strong) {
+                0.13f + (1f - style.transparency) * 0.14f
+            } else {
+                0.07f + (1f - style.transparency) * 0.08f
+            }
+            val topAlpha = (baseAlpha + 0.06f).coerceAtMost(0.30f)
+            val bottomAlpha = (baseAlpha * 0.55f).coerceAtLeast(0.03f)
+            Brush.linearGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = topAlpha),
+                    Color.White.copy(alpha = baseAlpha),
+                    Color.White.copy(alpha = bottomAlpha)
+                ),
+                start = Offset.Zero,
+                end = Offset(700f, 700f)
+            )
+        }
     }
-    val topAlpha = (baseAlpha + 0.06f).coerceAtMost(0.30f)
-    val bottomAlpha = (baseAlpha * 0.55f).coerceAtLeast(0.03f)
 
-    val bgBrush = Brush.linearGradient(
-        colors = listOf(
-            Color.White.copy(alpha = topAlpha),
-            Color.White.copy(alpha = baseAlpha),
-            Color.White.copy(alpha = bottomAlpha)
-        ),
-        start = Offset.Zero,
-        end = Offset(700f, 700f)
-    )
+    val rimBrush = remember(strong, isClearGlow, style.accent) {
+        if (isClearGlow) {
+            Brush.linearGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = if (strong) 0.72f else 0.56f),
+                    style.accent.light.copy(alpha = if (strong) 0.82f else 0.65f),
+                    style.accent.primary.copy(alpha = if (strong) 0.58f else 0.40f),
+                    style.accent.secondaryOrb.copy(alpha = 0.38f)
+                ),
+                start = Offset.Zero,
+                end = Offset(620f, 620f)
+            )
+        } else {
+            Brush.linearGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = if (strong) 0.30f else 0.22f),
+                    Color.White.copy(alpha = 0.10f),
+                    Color.White.copy(alpha = 0.04f)
+                ),
+                start = Offset.Zero,
+                end = Offset(550f, 550f)
+            )
+        }
+    }
 
-    val rimBrush = Brush.linearGradient(
-        colors = listOf(
-            Color.White.copy(alpha = if (strong) 0.30f else 0.22f),
-            Color.White.copy(alpha = 0.10f),
-            Color.White.copy(alpha = 0.04f)
-        ),
-        start = Offset.Zero,
-        end = Offset(550f, 550f)
-    )
+    val topGlossBrush = remember(isClearGlow, style.accent) {
+        if (isClearGlow) {
+            Brush.linearGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = 0.22f),
+                    style.accent.light.copy(alpha = 0.12f),
+                    Color.Transparent
+                ),
+                start = Offset(0f, 0f),
+                end = Offset(260f, 180f)
+            )
+        } else {
+            Brush.verticalGradient(
+                colors = listOf(Color(0x2EFFFFFF), Color.Transparent),
+                startY = 0f,
+                endY = 90f
+            )
+        }
+    }
+
+    val glowRimStroke = remember(isClearGlow, style.accent, strong) {
+        if (!isClearGlow) null
+        else Brush.linearGradient(
+            colors = listOf(
+                style.accent.light.copy(alpha = if (strong) 0.26f else 0.18f),
+                style.accent.primary.copy(alpha = if (strong) 0.18f else 0.12f),
+                style.accent.secondaryOrb.copy(alpha = 0.14f)
+            ),
+            start = Offset.Zero,
+            end = Offset(600f, 600f)
+        )
+    }
 
     this
         .clip(shape)
         .background(bgBrush)
-        .border(width = 1.dp, brush = rimBrush, shape = shape)
+        .border(width = if (isClearGlow && strong) 1.3.dp else 1.dp, brush = rimBrush, shape = shape)
         .drawWithContent {
             drawContent()
             val radiusPx = cornerRadius.toPx()
+            if (glowRimStroke != null) {
+                drawRoundRect(
+                    brush = glowRimStroke,
+                    cornerRadius = CornerRadius(radiusPx, radiusPx),
+                    style = Stroke(width = 4.dp.toPx())
+                )
+            }
             drawRoundRect(
-                brush = Brush.verticalGradient(
-                    colors = listOf(Color(0x2EFFFFFF), Color.Transparent),
-                    startY = 0f,
-                    endY = size.height * 0.28f
-                ),
+                brush = topGlossBrush,
                 cornerRadius = CornerRadius(radiusPx, radiusPx),
                 style = Stroke(width = 1.dp.toPx())
             )
@@ -299,7 +373,7 @@ fun LiquidGlassPillButton(
     val pressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
         targetValue = if (pressed && enabled) 0.96f else 1f,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        animationSpec = spring(stiffness = Spring.StiffnessHigh),
         label = "pillScale"
     )
 

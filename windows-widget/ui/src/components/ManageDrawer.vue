@@ -22,7 +22,7 @@ interface HistoryAlert {
   id: string
   senderId: string
   senderName: string
-  type: "voice" | "sound"
+  type: "voice" | "sound" | "urgent"
   label: string
   timestamp: string
   audioData?: string
@@ -31,6 +31,9 @@ interface HistoryAlert {
 interface Props {
   peers: Peer[]
   selfPeerId: string
+  selfRole?: "owner" | "admin" | "member"
+  ownerPeerId?: string | null
+  adminPeerIds?: string[]
   volume: number
   customAlerts: Record<string, CustomAlert>
   recentAlerts: HistoryAlert[]
@@ -40,6 +43,7 @@ interface Props {
 interface Emits {
   close: []
   renamePeer: [{ id: string; name: string }]
+  toggleAdmin: [peerId: string]
   removePeer: [peerId: string]
   refreshPeers: []
   addCustomAlert: [{ peerId: string; name: string; audioData: string; format: string }]
@@ -49,7 +53,10 @@ interface Emits {
 }
 
 const props = withDefaults(defineProps<Props>(), {
-  initialTab: "members"
+  initialTab: "members",
+  selfRole: "owner",
+  ownerPeerId: null,
+  adminPeerIds: () => []
 })
 const emit = defineEmits<Emits>()
 
@@ -193,11 +200,22 @@ function formatTime(timestamp: string): string {
 }
 
 function getAlertTypeClass(type: string) {
-  return type === "voice" ? "history-item__type--voice" : "history-item__type--sound"
+  if (type === "voice") return "history-item__type--voice"
+  if (type === "urgent") return "history-item__type--urgent"
+  return "history-item__type--sound"
 }
 
 function getAlertTypeLabel(type: string) {
-  return type === "voice" ? "VOICE" : "SOUND"
+  if (type === "voice") return "VOICE"
+  if (type === "urgent") return "URGENT"
+  return "SOUND"
+}
+
+function roleLabel(peerId: string): string {
+  if (!props.ownerPeerId) return peerId === props.selfPeerId ? "Owner" : ""
+  if (peerId === props.ownerPeerId) return "Owner"
+  if (props.adminPeerIds.includes(peerId)) return "Admin"
+  return ""
 }
 
 function replayCustomAlert(alert: CustomAlert, peerId: string) {
@@ -295,6 +313,9 @@ function replayCustomAlert(alert: CustomAlert, peerId: string) {
                 <span v-if="peer.peerId === props.selfPeerId" class="you-badge">YOU</span>
               </div>
               <div class="history-item__meta">
+                <span v-if="roleLabel(peer.peerId)" class="history-item__type" style="background: rgba(10,132,255,0.2); color: #7cc0ff;">
+                  {{ roleLabel(peer.peerId).toUpperCase() }}
+                </span>
                 <span class="history-item__type" :class="getAlertTypeClass(peer.peerType)">
                   {{ peer.peerType.toUpperCase() }}
                 </span>
@@ -302,6 +323,17 @@ function replayCustomAlert(alert: CustomAlert, peerId: string) {
               </div>
             </div>
             <div style="display: flex; align-items: center; gap: 6px;">
+              <button
+                v-if="props.selfRole === 'owner' && peer.peerId !== props.selfPeerId && editingPeer !== peer.peerId"
+                type="button"
+                class="btn btn--compact"
+                :class="{ 'btn--primary': props.adminPeerIds.includes(peer.peerId) }"
+                @click="emit('toggleAdmin', peer.peerId)"
+                style="padding: 2px 8px; font-size: 10px;"
+                :title="props.adminPeerIds.includes(peer.peerId) ? 'Remove Admin' : 'Make Admin'"
+              >
+                {{ props.adminPeerIds.includes(peer.peerId) ? "Admin" : "+ Admin" }}
+              </button>
               <button
                 v-if="editingPeer !== peer.peerId"
                 class="history-item__replay"

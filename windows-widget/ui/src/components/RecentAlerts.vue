@@ -3,7 +3,7 @@ interface Alert {
   id: string
   senderId: string
   senderName: string
-  type: "voice" | "sound"
+  type: "voice" | "sound" | "urgent"
   label: string
   timestamp: string
   audioData?: string

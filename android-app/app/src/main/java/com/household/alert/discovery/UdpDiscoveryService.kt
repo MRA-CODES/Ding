@@ -1,6 +1,11 @@
 package com.household.alert.discovery
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.util.Log
 import com.household.alert.protocol.DiscoveredPeer
@@ -45,14 +50,19 @@ class UdpDiscoveryService(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = ProtocolConstants.json
     private val discoveredMap = ConcurrentHashMap<String, DiscoveredPeer>()
+    private val lastSeenMillisMap = ConcurrentHashMap<String, Long>()
 
     private val _discoveredPeers = MutableStateFlow<List<DiscoveredPeer>>(emptyList())
     val discoveredPeers: StateFlow<List<DiscoveredPeer>> = _discoveredPeers.asStateFlow()
 
     private var socket: DatagramSocket? = null
     private var multicastLock: WifiManager.MulticastLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var listenerJob: Job? = null
     private var announcerJob: Job? = null
+    private var burstJob: Job? = null
 
     fun start() {
         if (listenerJob?.isActive == true) return
@@ -63,7 +73,19 @@ class UdpDiscoveryService(
                 setReferenceCounted(false)
                 acquire()
             }
+            @Suppress("DEPRECATION")
+            val mode = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wifiManager?.createWifiLock(mode, "ding_wifi_presence")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
         }
+
+        registerNetworkCallback()
 
         runCatching {
             socket = DatagramSocket(null).apply {
@@ -105,27 +127,53 @@ class UdpDiscoveryService(
         }
 
         announcerJob = scope.launch {
-            announce()
+            triggerPresenceBurst()
             while (isActive) {
                 delay(ProtocolConstants.HEARTBEAT_INTERVAL_MS)
+                pruneStalePeers()
                 announce()
             }
         }
     }
 
-    fun stop() {
-        scope.launch { sendGoodbye() }
-        listenerJob?.cancel()
-        announcerJob?.cancel()
-        runCatching { socket?.close() }
-        socket = null
-        runCatching {
-            if (multicastLock?.isHeld == true) multicastLock?.release()
+    private fun registerNetworkCallback() {
+        val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        connectivityManager = cm
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                Log.d(TAG, "Wi-Fi available — sending presence burst")
+                triggerPresenceBurst()
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                triggerPresenceBurst()
+            }
+
+            override fun onLost(network: Network) {
+                Log.d(TAG, "Wi-Fi lost — clearing live peer states")
+                clearDiscoveredPeers()
+                scope.launch { onPeersChanged() }
+            }
         }
-        multicastLock = null
+        networkCallback = cb
+        runCatching { cm.registerNetworkCallback(request, cb) }
     }
 
-    suspend fun discoverPeers(timeoutMs: Long = 2000L): List<DiscoveredPeer> = withContext(Dispatchers.IO) {
+    fun triggerPresenceBurst() {
+        burstJob?.cancel()
+        burstJob = scope.launch {
+            repeat(3) { idx ->
+                announce()
+                broadcastDiscoverOnce()
+                if (idx < 2) delay(350L)
+            }
+        }
+    }
+
+    private suspend fun broadcastDiscoverOnce() = withContext(Dispatchers.IO) {
         val cfg = dataStore.loadConfig()
         val discover = DiscoveryMessage.Discover(
             peerId = cfg.selfPeer.peerId,
@@ -136,6 +184,50 @@ class UdpDiscoveryService(
             timestamp = Instant.now().toString()
         )
         sendBroadcast(json.encodeToString(DiscoveryMessage.serializer(), discover))
+    }
+
+    private suspend fun pruneStalePeers() {
+        val now = System.currentTimeMillis()
+        val expired = lastSeenMillisMap.entries
+            .filter { now - it.value > ProtocolConstants.PEER_STALE_TIMEOUT_MS }
+            .map { it.key }
+        if (expired.isEmpty()) return
+
+        var changed = false
+        for (peerId in expired) {
+            lastSeenMillisMap.remove(peerId)
+            if (discoveredMap.remove(peerId) != null) {
+                changed = true
+            }
+        }
+        if (changed) {
+            _discoveredPeers.value = discoveredMap.values.toList()
+            onPeersChanged()
+        }
+    }
+
+    fun stop() {
+        scope.launch { sendGoodbye() }
+        networkCallback?.let { cb -> runCatching { connectivityManager?.unregisterNetworkCallback(cb) } }
+        networkCallback = null
+        burstJob?.cancel()
+        listenerJob?.cancel()
+        announcerJob?.cancel()
+        runCatching { socket?.close() }
+        socket = null
+        runCatching {
+            if (multicastLock?.isHeld == true) multicastLock?.release()
+        }
+        runCatching {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        }
+        multicastLock = null
+        wifiLock = null
+    }
+
+    suspend fun discoverPeers(timeoutMs: Long = 1600L): List<DiscoveredPeer> = withContext(Dispatchers.IO) {
+        broadcastDiscoverOnce()
+        announce()
         delay(timeoutMs)
         discoveredMap.values.toList()
     }
@@ -152,6 +244,8 @@ class UdpDiscoveryService(
             apiPort = cfg.selfPeer.apiPort,
             wsPort = cfg.selfPeer.wsPort,
             memberCount = cfg.knownPeers.size + 1,
+            ownerPeerId = house.ownerPeerId.takeIf { it.isNotBlank() },
+            adminPeerIds = house.adminPeerIds,
             timestamp = Instant.now().toString()
         )
         sendBroadcast(json.encodeToString(DiscoveryMessage.serializer(), announce))
@@ -169,8 +263,35 @@ class UdpDiscoveryService(
     }
 
     fun clearDiscoveredPeers() {
+        lastSeenMillisMap.clear()
         discoveredMap.clear()
         _discoveredPeers.value = emptyList()
+    }
+
+    suspend fun markPeerAliveFromTraffic(peerId: String, srcIp: String) {
+        val cfg = dataStore.loadConfig()
+        val house = cfg.house ?: return
+        val known = cfg.knownPeers[peerId] ?: return
+        val now = Instant.now().toString()
+        val wasOffline = !discoveredMap.containsKey(peerId)
+        lastSeenMillisMap[peerId] = System.currentTimeMillis()
+        discoveredMap[peerId] = DiscoveredPeer(
+            peerId = peerId,
+            peerName = known.peerName,
+            peerType = known.peerType,
+            apiPort = known.apiPort,
+            wsPort = known.wsPort,
+            apiAddr = srcIp.ifBlank { known.apiAddr },
+            lastSeen = now,
+            houseId = house.houseId,
+            houseName = house.houseName,
+            ownerPeerId = house.ownerPeerId,
+            adminPeerIds = house.adminPeerIds
+        )
+        _discoveredPeers.value = discoveredMap.values.toList()
+        if (wasOffline) {
+            onPeersChanged()
+        }
     }
 
     fun getDiscoveredPeersSnapshot(): List<DiscoveredPeer> = discoveredMap.values.toList()
@@ -212,13 +333,14 @@ class UdpDiscoveryService(
                     apiPort = cfg.selfPeer.apiPort,
                     wsPort = cfg.selfPeer.wsPort,
                     memberCount = cfg.knownPeers.size + 1,
+                    ownerPeerId = house.ownerPeerId.takeIf { it.isNotBlank() },
+                    adminPeerIds = house.adminPeerIds,
                     timestamp = Instant.now().toString()
                 )
                 val bytes = json.encodeToString(DiscoveryMessage.serializer(), announce).toByteArray(Charsets.UTF_8)
                 runCatching {
                     val replyAddr = InetAddress.getByName(srcIp)
                     socket?.send(DatagramPacket(bytes, bytes.size, replyAddr, srcPort))
-                    // Also send to standard discovery port in case peer listens on 54321
                     if (srcPort != ProtocolConstants.DISCOVERY_PORT) {
                         socket?.send(DatagramPacket(bytes, bytes.size, replyAddr, ProtocolConstants.DISCOVERY_PORT))
                     }
@@ -230,6 +352,7 @@ class UdpDiscoveryService(
                 if (cfg.house != null && msg.houseId != cfg.house.houseId) {
                     if (cfg.knownPeers.containsKey(msg.peerId)) {
                         dataStore.removePeer(msg.peerId)
+                        lastSeenMillisMap.remove(msg.peerId)
                         discoveredMap.remove(msg.peerId)
                         _discoveredPeers.value = discoveredMap.values.toList()
                         onPeersChanged()
@@ -238,6 +361,8 @@ class UdpDiscoveryService(
                 }
 
                 val now = Instant.now().toString()
+                val previous = discoveredMap[msg.peerId]
+                val wasKnownOnline = previous != null && previous.apiAddr == srcIp && previous.houseName == msg.houseName
                 val peer = DiscoveredPeer(
                     peerId = msg.peerId,
                     peerName = msg.peerName,
@@ -247,24 +372,53 @@ class UdpDiscoveryService(
                     apiAddr = srcIp,
                     lastSeen = now,
                     houseId = msg.houseId,
-                    houseName = msg.houseName
+                    houseName = msg.houseName,
+                    ownerPeerId = msg.ownerPeerId,
+                    adminPeerIds = msg.adminPeerIds
                 )
+                lastSeenMillisMap[msg.peerId] = System.currentTimeMillis()
                 discoveredMap[msg.peerId] = peer
                 _discoveredPeers.value = discoveredMap.values.toList()
 
                 if (cfg.house != null) {
-                    dataStore.upsertPeer(
-                        PeerConfig(
-                            peerId = peer.peerId,
-                            peerName = peer.peerName,
-                            peerType = peer.peerType,
-                            apiPort = peer.apiPort,
-                            wsPort = peer.wsPort,
-                            apiAddr = srcIp,
-                            lastSeen = now
+                    val knownPeer = cfg.knownPeers[peer.peerId]
+                    val ipOrPortChanged = knownPeer == null || knownPeer.apiAddr != srcIp || knownPeer.apiPort != peer.apiPort
+                    if (ipOrPortChanged) {
+                        dataStore.upsertPeer(
+                            PeerConfig(
+                                peerId = peer.peerId,
+                                peerName = peer.peerName,
+                                peerType = peer.peerType,
+                                apiPort = peer.apiPort,
+                                wsPort = peer.wsPort,
+                                apiAddr = srcIp,
+                                lastSeen = now
+                            )
                         )
+                    }
+                    // Keep owner/admin/house name synced if announced by owner or admin
+                    val msgFromAuthority = !msg.ownerPeerId.isNullOrBlank() && (
+                        msg.peerId == msg.ownerPeerId || msg.adminPeerIds.contains(msg.peerId)
                     )
-                    onPeersChanged()
+                    if (msgFromAuthority && (
+                            cfg.house.houseName != msg.houseName ||
+                                (cfg.house.ownerPeerId.isBlank() && !msg.ownerPeerId.isNullOrBlank()) ||
+                                cfg.house.adminPeerIds != msg.adminPeerIds
+                            )
+                    ) {
+                        dataStore.applyRemoteHouseSync(
+                            com.household.alert.protocol.WsMessage.HouseSync(
+                                houseId = msg.houseId,
+                                houseName = msg.houseName,
+                                ownerPeerId = msg.ownerPeerId.orEmpty(),
+                                adminPeerIds = msg.adminPeerIds,
+                                senderId = msg.peerId
+                            )
+                        )
+                    }
+                    if (!wasKnownOnline) {
+                        onPeersChanged()
+                    }
                 }
             }
 
@@ -273,16 +427,35 @@ class UdpDiscoveryService(
                 if (msg.houseId != house.houseId || msg.peerId == cfg.selfPeer.peerId) return
                 val existing = discoveredMap[msg.peerId]
                 val now = Instant.now().toString()
+                lastSeenMillisMap[msg.peerId] = System.currentTimeMillis()
                 if (existing != null) {
-                    discoveredMap[msg.peerId] = existing.copy(lastSeen = now)
+                    discoveredMap[msg.peerId] = existing.copy(apiAddr = srcIp, lastSeen = now)
                     _discoveredPeers.value = discoveredMap.values.toList()
+                } else {
+                    // Resurrect previously offline known peer immediately
+                    val known = cfg.knownPeers[msg.peerId]
+                    discoveredMap[msg.peerId] = DiscoveredPeer(
+                        peerId = msg.peerId,
+                        peerName = known?.peerName ?: msg.peerName,
+                        peerType = known?.peerType ?: PeerType.UNKNOWN,
+                        apiPort = known?.apiPort ?: ProtocolConstants.API_PORT,
+                        wsPort = known?.wsPort ?: ProtocolConstants.WS_PORT,
+                        apiAddr = srcIp,
+                        lastSeen = now,
+                        houseId = house.houseId,
+                        houseName = house.houseName,
+                        ownerPeerId = house.ownerPeerId,
+                        adminPeerIds = house.adminPeerIds
+                    )
+                    _discoveredPeers.value = discoveredMap.values.toList()
+                    onPeersChanged()
                 }
-                onPeersChanged()
             }
 
             is DiscoveryMessage.Goodbye -> {
                 val house = cfg.house ?: return
                 if (msg.houseId != house.houseId) return
+                lastSeenMillisMap.remove(msg.peerId)
                 discoveredMap.remove(msg.peerId)
                 _discoveredPeers.value = discoveredMap.values.toList()
                 if (cfg.knownPeers.containsKey(msg.peerId)) {

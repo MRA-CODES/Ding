@@ -21,7 +21,9 @@ object ProtocolConstants {
     const val API_PORT: Int = 8080
     const val WS_PORT: Int = 8081
     const val PROTOCOL_VERSION: Int = 1
-    const val HEARTBEAT_INTERVAL_MS: Long = 10_000L
+    const val HEARTBEAT_INTERVAL_MS: Long = 5_000L
+    const val PEER_STALE_TIMEOUT_MS: Long = 16_000L
+    const val MAX_SAVED_HOUSES: Int = 3
 
     val json: Json = Json {
         ignoreUnknownKeys = true
@@ -112,6 +114,8 @@ sealed class DiscoveryMessage {
         @SerialName("api_port") val apiPort: Int = ProtocolConstants.API_PORT,
         @SerialName("ws_port") val wsPort: Int = ProtocolConstants.WS_PORT,
         @SerialName("member_count") val memberCount: Int = 1,
+        @SerialName("owner_peer_id") val ownerPeerId: String? = null,
+        @SerialName("admin_peer_ids") val adminPeerIds: List<String> = emptyList(),
         val timestamp: String = Instant.now().toString()
     ) : DiscoveryMessage()
 
@@ -149,6 +153,8 @@ data class HandshakeResponse(
     val success: Boolean,
     @SerialName("session_token") val sessionToken: String? = null,
     @SerialName("house_name") val houseName: String? = null,
+    @SerialName("owner_peer_id") val ownerPeerId: String? = null,
+    @SerialName("admin_peer_ids") val adminPeerIds: List<String> = emptyList(),
     val members: List<PeerInfo> = emptyList(),
     @SerialName("custom_alerts") val customAlerts: Map<String, CustomAlert> = emptyMap(),
     val error: String? = null
@@ -176,8 +182,16 @@ data class DiscoveredPeer(
     val apiAddr: String,
     val lastSeen: String,
     val houseId: String,
-    val houseName: String
+    val houseName: String,
+    val ownerPeerId: String? = null,
+    val adminPeerIds: List<String> = emptyList()
 )
+
+enum class HouseRole(val label: String) {
+    OWNER("Owner"),
+    ADMIN("Admin"),
+    MEMBER("Member")
+}
 
 @Serializable
 data class CustomAlert(
@@ -224,6 +238,8 @@ sealed class WsMessage {
         @SerialName("sender_id") val senderId: String,
         @SerialName("sender_name") val senderName: String,
         @SerialName("house_id") val houseId: String? = null,
+        val urgent: Boolean = false,
+        @SerialName("duration_ms") val durationMs: Int = 0,
         val timestamp: String = Instant.now().toString(),
         val nonce: String
     ) : WsMessage() {
@@ -274,6 +290,19 @@ sealed class WsMessage {
     @Serializable
     @SerialName("settings_updated")
     data class SettingsUpdated(val key: String, val value: String) : WsMessage()
+
+    @Serializable
+    @SerialName("house_sync")
+    data class HouseSync(
+        @SerialName("house_id") val houseId: String,
+        @SerialName("house_name") val houseName: String,
+        @SerialName("owner_peer_id") val ownerPeerId: String,
+        @SerialName("admin_peer_ids") val adminPeerIds: List<String> = emptyList(),
+        @SerialName("pin_hash") val pinHash: String? = null,
+        @SerialName("plain_pin") val plainPin: String? = null,
+        @SerialName("sender_id") val senderId: String,
+        val timestamp: String = Instant.now().toString()
+    ) : WsMessage()
 }
 
 @Serializable
@@ -283,13 +312,31 @@ data class HouseConfig(
     @SerialName("pin_hash") val pinHash: String,
     @Serializable(with = UnsignedByteArraySerializer::class)
     @SerialName("pin_salt") val pinSalt: ByteArray,
+    @SerialName("owner_peer_id") val ownerPeerId: String = "",
+    @SerialName("admin_peer_ids") val adminPeerIds: List<String> = emptyList(),
     @SerialName("created_at") val createdAt: String = Instant.now().toString(),
     @SerialName("updated_at") val updatedAt: String = Instant.now().toString()
 ) {
+    fun roleFor(peerId: String): HouseRole = when {
+        ownerPeerId.isBlank() -> HouseRole.OWNER // Legacy house backward-compat
+        peerId == ownerPeerId -> HouseRole.OWNER
+        adminPeerIds.contains(peerId) -> HouseRole.ADMIN
+        else -> HouseRole.MEMBER
+    }
+
+    fun canEditHouse(peerId: String): Boolean {
+        val role = roleFor(peerId)
+        return role == HouseRole.OWNER || role == HouseRole.ADMIN
+    }
+
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is HouseConfig) return false
-        return houseId == other.houseId && pinHash == other.pinHash
+        return houseId == other.houseId &&
+            houseName == other.houseName &&
+            pinHash == other.pinHash &&
+            ownerPeerId == other.ownerPeerId &&
+            adminPeerIds == other.adminPeerIds
     }
 
     override fun hashCode(): Int = houseId.hashCode()
@@ -307,6 +354,15 @@ data class PeerConfig(
 )
 
 @Serializable
+data class SavedHouseProfile(
+    val house: HouseConfig,
+    @SerialName("plain_pin") val plainPin: String = "",
+    @SerialName("known_peers") val knownPeers: Map<String, PeerConfig> = emptyMap(),
+    @SerialName("custom_alerts") val customAlerts: Map<String, CustomAlert> = emptyMap(),
+    @SerialName("last_used_at") val lastUsedAt: String = Instant.now().toString()
+)
+
+@Serializable
 data class UserSettings(
     val volume: Float = 0.85f,
     @SerialName("auto_play") val autoPlay: Boolean = true,
@@ -317,9 +373,12 @@ data class UserSettings(
     @SerialName("glass_blur") val glassBlur: Float = 0.65f,
     @SerialName("glass_transparency") val glassTransparency: Float = 0.52f,
     @SerialName("accent_tint") val accentTint: String = "blue",
+    @SerialName("glass_style") val glassStyle: String = "frosted", // "frosted" | "clear_glow"
     val muted: Boolean = false,
     @SerialName("widget_compact") val widgetCompact: Boolean = false,
-    @SerialName("show_offline_members") val showOfflineMembers: Boolean = true
+    @SerialName("show_offline_members") val showOfflineMembers: Boolean = true,
+    @SerialName("pinned_quick_peer_id") val pinnedQuickPeerId: String? = null,
+    @SerialName("tutorial_completed") val tutorialCompleted: Boolean = false
 )
 
 @Serializable
@@ -328,7 +387,9 @@ data class AppConfig(
     @SerialName("self_peer") val selfPeer: PeerConfig,
     @SerialName("known_peers") val knownPeers: Map<String, PeerConfig> = emptyMap(),
     @SerialName("custom_alerts") val customAlerts: Map<String, CustomAlert> = emptyMap(),
-    val settings: UserSettings = UserSettings()
+    val settings: UserSettings = UserSettings(),
+    @SerialName("saved_houses") val savedHouses: List<SavedHouseProfile> = emptyList(),
+    @SerialName("peer_ding_counts") val peerDingCounts: Map<String, Int> = emptyMap()
 )
 
 @Serializable

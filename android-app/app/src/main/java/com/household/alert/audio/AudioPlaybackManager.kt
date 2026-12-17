@@ -7,6 +7,9 @@ import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.MediaPlayer
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -18,15 +21,162 @@ import kotlin.math.sin
 
 /**
  * Instant zero-click audio playback for incoming alerts and voice clips.
- * Voice clips are played directly from memory / ephemeral cache and immediately purged.
+ * All audio routes exclusively via Android Media Volume (USAGE_MEDIA / STREAM_MUSIC).
  */
 class AudioPlaybackManager(private val context: Context) {
+
+    private val _isUrgentPlaying = MutableStateFlow(false)
+    val isUrgentPlaying: StateFlow<Boolean> = _isUrgentPlaying.asStateFlow()
+
+    @Volatile
+    private var urgentCancelRequested = false
+
+    @Volatile
+    private var activeUrgentTrack: AudioTrack? = null
+
+    private val urgentQueueLock = Any()
+    private var urgentLoopRunning = false
+    private var urgentQueuedCount = 0
 
     suspend fun playDefaultDing(volume: Float = 0.85f) {
         runCatching {
             val wavBytes = generateDingWav()
             playWavOrMediaBytes(wavBytes, "wav", volume)
         }
+    }
+
+    /**
+     * Plays 10-second Emergency alerts sequentially (queued requests concatenate one after another without overlap)
+     * exclusively over Media Audio while respecting the user's mute/volume settings.
+     */
+    suspend fun playUrgent10sAlert(volume: Float = 1.0f) = withContext(Dispatchers.IO) {
+        val shouldStart = synchronized(urgentQueueLock) {
+            if (urgentLoopRunning) {
+                if (urgentQueuedCount < 3) {
+                    urgentQueuedCount += 1
+                }
+                false
+            } else {
+                urgentLoopRunning = true
+                urgentCancelRequested = false
+                true
+            }
+        }
+        if (!shouldStart) return@withContext
+
+        _isUrgentPlaying.value = true
+        val wavBytes = generateUrgentSirenWav()
+        val effectiveVolume = volume.coerceIn(0f, 1f)
+
+        val minBuf = AudioTrack.getMinBufferSize(
+            48000,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(4096)
+
+        val track = runCatching {
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setSampleRate(48000)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .build()
+                )
+                .setBufferSizeInBytes(minBuf * 2)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+        }.getOrNull()
+
+        if (track == null || track.state != AudioTrack.STATE_INITIALIZED) {
+            runCatching { track?.release() }
+            try {
+                while (!urgentCancelRequested) {
+                    val endAt = System.currentTimeMillis() + 10_000L
+                    while (System.currentTimeMillis() < endAt && !urgentCancelRequested) {
+                        playViaMediaPlayer(wavBytes, "wav", effectiveVolume)
+                    }
+                    val hasNext = synchronized(urgentQueueLock) {
+                        if (urgentCancelRequested || urgentQueuedCount <= 0) {
+                            urgentQueuedCount = 0
+                            urgentLoopRunning = false
+                            false
+                        } else {
+                            urgentQueuedCount -= 1
+                            true
+                        }
+                    }
+                    if (!hasNext) break
+                }
+            } finally {
+                synchronized(urgentQueueLock) {
+                    urgentQueuedCount = 0
+                    urgentLoopRunning = false
+                }
+                _isUrgentPlaying.value = false
+            }
+            return@withContext
+        }
+
+        activeUrgentTrack = track
+        try {
+            track.setVolume(effectiveVolume)
+            track.play()
+            val dataOffset = 44
+            val dataSize = wavBytes.size - dataOffset
+            while (!urgentCancelRequested) {
+                val deadline = System.currentTimeMillis() + 10_000L
+                while (System.currentTimeMillis() < deadline && !urgentCancelRequested) {
+                    var pos = dataOffset
+                    val end = dataOffset + dataSize
+                    while (pos < end && System.currentTimeMillis() < deadline && !urgentCancelRequested) {
+                        val chunk = minOf(minBuf, end - pos)
+                        val written = track.write(wavBytes, pos, chunk, AudioTrack.WRITE_BLOCKING)
+                        if (written <= 0) break
+                        pos += written
+                    }
+                }
+                val hasNext = synchronized(urgentQueueLock) {
+                    if (urgentCancelRequested || urgentQueuedCount <= 0) {
+                        urgentQueuedCount = 0
+                        urgentLoopRunning = false
+                        false
+                    } else {
+                        urgentQueuedCount -= 1
+                        true
+                    }
+                }
+                if (!hasNext) break
+            }
+        } catch (_: Throwable) {
+            // Stop gracefully
+        } finally {
+            synchronized(urgentQueueLock) {
+                urgentQueuedCount = 0
+                urgentLoopRunning = false
+            }
+            activeUrgentTrack = null
+            _isUrgentPlaying.value = false
+            runCatching { track.stop() }
+            runCatching { track.release() }
+        }
+    }
+
+    fun stopUrgentPlayback() {
+        synchronized(urgentQueueLock) {
+            urgentQueuedCount = 0
+            urgentCancelRequested = true
+            urgentLoopRunning = false
+        }
+        _isUrgentPlaying.value = false
+        runCatching { activeUrgentTrack?.pause() }
+        runCatching { activeUrgentTrack?.flush() }
     }
 
     suspend fun playAudioBytes(bytes: ByteArray, format: String = "wav", volume: Float = 0.85f) {
@@ -243,6 +393,29 @@ class AudioPlaybackManager(private val context: Context) {
                 val t = i.toDouble() / sampleRate
                 val envelope = exp(-t * 4.0)
                 val sample = (sin(2.0 * PI * freq1 * t) + 0.5 * sin(2.0 * PI * freq2 * t)) * envelope * 0.3
+                val s16 = (sample * Short.MAX_VALUE).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                buf.putShort(s16)
+            }
+            return wrapPcmAsWav(pcmBytes, sampleRate, 1, 16)
+        }
+
+        /**
+         * Generates a 1.0-second high-urgency dual-tone siren pulse looped for 10s on Urgent alerts.
+         */
+        fun generateUrgentSirenWav(): ByteArray {
+            val sampleRate = 48000
+            val durationSec = 1.0
+            val totalSamples = (sampleRate * durationSec).toInt()
+            val pcmBytes = ByteArray(totalSamples * 2)
+            val buf = ByteBuffer.wrap(pcmBytes).order(ByteOrder.LITTLE_ENDIAN)
+
+            for (i in 0 until totalSamples) {
+                val t = i.toDouble() / sampleRate
+                // Rapid 3-pulse burst inside each 1-second cycle
+                val phase = (t % 0.333) / 0.333
+                val gate = if (phase < 0.72) 1.0 else 0.08
+                val freq = if ((i / (sampleRate / 6)) % 2 == 0) 1174.66 else 987.77
+                val sample = (sin(2.0 * PI * freq * t) + 0.4 * sin(2.0 * PI * (freq * 1.5) * t)) * gate * 0.42
                 val s16 = (sample * Short.MAX_VALUE).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
                 buf.putShort(s16)
             }

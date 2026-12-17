@@ -6,14 +6,22 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.household.alert.DingApplication
 import com.household.alert.audio.AudioPlaybackManager
+import com.household.alert.messaging.PeerClient
 import com.household.alert.protocol.AudioFormat
 import com.household.alert.protocol.CustomAlert
 import com.household.alert.protocol.DiscoveredPeer
 import com.household.alert.protocol.HistoryAlert
+import com.household.alert.protocol.HouseRole
 import com.household.alert.protocol.PeerType
+import com.household.alert.protocol.SavedHouseProfile
+import com.household.alert.protocol.WsMessage
+import com.household.alert.storage.JsonDataStore
 import com.household.alert.ui.widget.DingGlanceWidget
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -31,6 +39,7 @@ data class UiPeer(
     val peerType: PeerType,
     val isOnline: Boolean,
     val isSelf: Boolean,
+    val role: HouseRole = HouseRole.MEMBER,
     val apiAddr: String,
     val apiPort: Int,
     val lastSeen: String
@@ -40,6 +49,8 @@ data class HouseUiState(
     val isInitialized: Boolean = false,
     val houseId: String? = null,
     val houseName: String = "",
+    val selfRole: HouseRole = HouseRole.OWNER,
+    val canEditHouse: Boolean = true,
     val pin: String = "",
     val selfPeerId: String = "",
     val selfName: String = "",
@@ -52,10 +63,17 @@ data class HouseUiState(
     val glassBlur: Float = 0.65f,
     val glassTransparency: Float = 0.52f,
     val accentTint: String = "blue",
+    val glassStyle: String = "frosted",
     val peers: List<UiPeer> = emptyList(),
     val discoveredPeers: List<DiscoveredPeer> = emptyList(),
+    val savedHouses: List<SavedHouseProfile> = emptyList(),
+    val pinnedQuickPeerId: String? = null,
+    val quickTargetPeer: UiPeer? = null,
     val customAlerts: Map<String, CustomAlert> = emptyMap(),
     val alertHistory: List<HistoryAlert> = emptyList(),
+    val isUrgentPlaying: Boolean = false,
+    val tutorialCompleted: Boolean = false,
+    val showTutorialOverlay: Boolean = false,
     val recordingPeerId: String? = null,
     val recordingAmplitude: Float = 0f,
     val isRecordingCustomAlert: Boolean = false,
@@ -92,6 +110,7 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
         val wifiName: String = "Home Wi-Fi",
         val isScanning: Boolean = false,
         val isBusy: Boolean = false,
+        val showTutorialOverlay: Boolean = false,
         val error: String? = null,
         val statusBanner: String? = null
     )
@@ -106,14 +125,22 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch {
+            val audioStateFlow = combine(audioRecorder.amplitude, audioPlayback.isUrgentPlaying) { amp, urgentPlaying ->
+                amp to urgentPlaying
+            }
             combine(
                 dataStore.configFlow,
                 dataStore.historyFlow,
                 discovery.discoveredPeers,
-                audioRecorder.amplitude,
+                audioStateFlow,
                 localTransient
-            ) { cfg, history, liveDiscovered, amp, transient ->
+            ) { cfg, history, liveDiscovered, audioTuple, transient ->
+                val (amp, urgentPlaying) = audioTuple
                 val liveById = liveDiscovered.associateBy { it.peerId }
+                val house = cfg.house
+                val selfRole = house?.roleFor(cfg.selfPeer.peerId) ?: HouseRole.OWNER
+                val canEditHouse = house?.canEditHouse(cfg.selfPeer.peerId) ?: true
+
                 val peerList = buildList {
                     add(
                         UiPeer(
@@ -122,6 +149,7 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
                             peerType = PeerType.ANDROID,
                             isOnline = true,
                             isSelf = true,
+                            role = selfRole,
                             apiAddr = discovery.getLocalIpv4Address(),
                             apiPort = cfg.selfPeer.apiPort,
                             lastSeen = Instant.now().toString()
@@ -136,6 +164,7 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
                                 peerType = known.peerType,
                                 isOnline = live != null,
                                 isSelf = false,
+                                role = house?.roleFor(known.peerId) ?: HouseRole.MEMBER,
                                 apiAddr = live?.apiAddr ?: known.apiAddr,
                                 apiPort = live?.apiPort ?: known.apiPort,
                                 lastSeen = live?.lastSeen ?: known.lastSeen
@@ -144,8 +173,8 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     liveDiscovered
                         .filter { d ->
-                            cfg.house != null &&
-                                d.houseId == cfg.house.houseId &&
+                            house != null &&
+                                d.houseId == house.houseId &&
                                 d.peerId != cfg.selfPeer.peerId &&
                                 !cfg.knownPeers.containsKey(d.peerId)
                         }
@@ -157,6 +186,7 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
                                     peerType = d.peerType,
                                     isOnline = true,
                                     isSelf = false,
+                                    role = house?.roleFor(d.peerId) ?: HouseRole.MEMBER,
                                     apiAddr = d.apiAddr,
                                     apiPort = d.apiPort,
                                     lastSeen = d.lastSeen
@@ -165,10 +195,15 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
                         }
                 }
 
+                val quickPeerId = JsonDataStore.resolveQuickTargetPeerId(cfg, peerList.map { it.peerId })
+                val quickTarget = quickPeerId?.let { targetId -> peerList.firstOrNull { it.peerId == targetId } }
+
                 HouseUiState(
                     isInitialized = true,
-                    houseId = cfg.house?.houseId,
-                    houseName = cfg.house?.houseName.orEmpty(),
+                    houseId = house?.houseId,
+                    houseName = house?.houseName.orEmpty(),
+                    selfRole = selfRole,
+                    canEditHouse = canEditHouse,
                     pin = transient.pin,
                     selfPeerId = cfg.selfPeer.peerId,
                     selfName = cfg.selfPeer.peerName,
@@ -181,10 +216,17 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
                     glassBlur = cfg.settings.glassBlur,
                     glassTransparency = cfg.settings.glassTransparency,
                     accentTint = cfg.settings.accentTint,
+                    glassStyle = cfg.settings.glassStyle,
                     peers = peerList,
                     discoveredPeers = liveDiscovered,
+                    savedHouses = cfg.savedHouses,
+                    pinnedQuickPeerId = cfg.settings.pinnedQuickPeerId,
+                    quickTargetPeer = quickTarget,
                     customAlerts = cfg.customAlerts,
                     alertHistory = history,
+                    isUrgentPlaying = urgentPlaying,
+                    tutorialCompleted = cfg.settings.tutorialCompleted,
+                    showTutorialOverlay = transient.showTutorialOverlay || (house != null && !cfg.settings.tutorialCompleted),
                     recordingPeerId = transient.recordingPeerId,
                     recordingAmplitude = amp,
                     isRecordingCustomAlert = transient.isRecordingCustomAlert,
@@ -200,6 +242,11 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.value = merged
             }
         }
+    }
+
+    fun onAppForegrounded() {
+        discovery.triggerPresenceBurst()
+        localTransient.update { it.copy(wifiName = discovery.getCurrentWifiLabel()) }
     }
 
     fun clearBanner() {
@@ -228,8 +275,10 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             localTransient.update { it.copy(isBusy = true, error = null) }
             runCatching {
+                runCatching { discovery.sendGoodbye() }
+                discovery.clearDiscoveredPeers()
                 dataStore.createHouse(houseName, pin, deviceName)
-                discovery.announce()
+                discovery.triggerPresenceBurst()
                 DingGlanceWidget.refreshAll(app)
             }.onSuccess {
                 localTransient.update { it.copy(isBusy = false, pin = pin, error = null) }
@@ -239,19 +288,22 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun joinHouse(pin: String, deviceName: String) {
-        if (pin.length != 4 || deviceName.isBlank()) {
+    fun joinHouse(pin: String, deviceName: String, preferredHouseId: String? = null) {
+        val cleanPin = pin.trim()
+        val cleanName = deviceName.trim()
+        if (cleanPin.length != 4 || cleanName.isBlank()) {
             localTransient.update { it.copy(error = "Enter the 4-digit PIN and your device name.") }
             return
         }
         viewModelScope.launch {
             localTransient.update { it.copy(isBusy = true, error = null) }
-            var candidates = discovery.getDiscoveredPeersSnapshot()
+            // Always run a fresh UDP scan so newly created houses / updated IPs are never missed
+            val fresh = discovery.discoverPeers(1400L)
+            val candidates = (fresh + discovery.getDiscoveredPeersSnapshot())
+                .distinctBy { it.peerId }
+                .sortedByDescending { it.lastSeen }
+
             if (candidates.isEmpty()) {
-                candidates = discovery.discoverPeers(1800L)
-            }
-            val target = candidates.firstOrNull()
-            if (target == null) {
                 localTransient.update {
                     it.copy(isBusy = false, error = "No household devices found on Wi-Fi. Rescan or create a new house.")
                 }
@@ -259,36 +311,51 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             val cfg = dataStore.loadConfig()
-            val handshakeResult = peerClient.handshake(
-                target = target,
-                selfPeerId = cfg.selfPeer.peerId,
-                deviceName = deviceName.trim(),
-                pin = pin
-            )
+            val housesByGroup = candidates.groupBy { it.houseId }
+            val houseOrder = if (!preferredHouseId.isNullOrBlank() && housesByGroup.containsKey(preferredHouseId)) {
+                listOf(preferredHouseId)
+            } else {
+                housesByGroup.keys.toList()
+            }
 
-            handshakeResult.onSuccess { resp ->
-                if (!resp.success) {
-                    localTransient.update {
-                        it.copy(isBusy = false, error = resp.error ?: "Invalid PIN")
+            var lastError: String? = null
+            for (houseId in houseOrder) {
+                val groupPeers = housesByGroup[houseId].orEmpty()
+                for (target in groupPeers) {
+                    val handshakeResult = peerClient.handshake(
+                        target = target,
+                        selfPeerId = cfg.selfPeer.peerId,
+                        deviceName = cleanName,
+                        pin = cleanPin
+                    )
+                    val resp = handshakeResult.getOrNull()
+                    if (resp != null && resp.success) {
+                        dataStore.saveJoinedHouse(
+                            houseId = target.houseId,
+                            houseName = resp.houseName ?: target.houseName,
+                            pin = cleanPin,
+                            deviceName = cleanName,
+                            peers = groupPeers,
+                            remoteCustomAlerts = resp.customAlerts,
+                            ownerPeerId = resp.ownerPeerId ?: target.ownerPeerId,
+                            adminPeerIds = resp.adminPeerIds.ifEmpty { target.adminPeerIds }
+                        )
+                        discovery.triggerPresenceBurst()
+                        app.requestWidgetRefresh()
+                        localTransient.update { it.copy(isBusy = false, pin = cleanPin, error = null) }
+                        return@launch
+                    } else if (resp != null && !resp.success) {
+                        lastError = resp.error ?: "Invalid PIN"
+                        // PIN rejected by this house; stop trying other peers of this same house
+                        break
+                    } else {
+                        lastError = PeerClient.friendlyError(handshakeResult.exceptionOrNull(), target.peerName)
                     }
-                    return@onSuccess
                 }
-                val sameHousePeers = candidates.filter { it.houseId == target.houseId }
-                dataStore.saveJoinedHouse(
-                    houseId = target.houseId,
-                    houseName = resp.houseName ?: target.houseName,
-                    pin = pin,
-                    deviceName = deviceName,
-                    peers = sameHousePeers,
-                    remoteCustomAlerts = resp.customAlerts
-                )
-                discovery.announce()
-                DingGlanceWidget.refreshAll(app)
-                localTransient.update { it.copy(isBusy = false, pin = pin, error = null) }
-            }.onFailure { err ->
-                localTransient.update {
-                    it.copy(isBusy = false, error = err.message ?: "Failed to connect to peer")
-                }
+            }
+
+            localTransient.update {
+                it.copy(isBusy = false, error = lastError ?: "Invalid PIN")
             }
         }
     }
@@ -321,6 +388,7 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
                 houseId = cfg.house?.houseId
             )
             result.onSuccess {
+                dataStore.incrementPeerDingCount(targetPeer.peerId)
                 dataStore.appendHistory(
                     HistoryAlert(
                         id = UUID.randomUUID().toString(),
@@ -330,12 +398,83 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
                         label = "Default Ding"
                     )
                 )
-                DingGlanceWidget.refreshAll(app)
+                app.requestWidgetRefresh()
                 localTransient.update { it.copy(statusBanner = "Sent ding to ${targetPeer.peerName}", error = null) }
             }.onFailure { err ->
-                localTransient.update { it.copy(error = err.message ?: "Could not reach ${targetPeer.peerName}") }
+                localTransient.update { it.copy(error = PeerClient.friendlyError(err, targetPeer.peerName), statusBanner = null) }
             }
         }
+    }
+
+    fun sendDingAll() {
+        viewModelScope.launch {
+            val cfg = dataStore.loadConfig()
+            val others = _uiState.value.peers.filter { !it.isSelf && it.peerId != cfg.selfPeer.peerId }
+            if (others.isEmpty()) {
+                localTransient.update {
+                    it.copy(statusBanner = "No other household devices joined yet", error = null)
+                }
+                return@launch
+            }
+
+            val targets = others.filter { it.isOnline }.ifEmpty { others }
+            val results = coroutineScope {
+                targets.map { peer ->
+                    async {
+                        peer to peerClient.sendDefaultAlert(
+                            targetPeerId = peer.peerId,
+                            targetAddr = peer.apiAddr,
+                            targetPort = peer.apiPort,
+                            senderId = cfg.selfPeer.peerId,
+                            senderName = cfg.selfPeer.peerName,
+                            houseId = cfg.house?.houseId
+                        )
+                    }
+                }.awaitAll()
+            }
+            val succeeded = results.count { it.second.isSuccess }
+            val failed = results.size - succeeded
+            if (succeeded > 0) {
+                dataStore.appendHistory(
+                    HistoryAlert(
+                        id = UUID.randomUUID().toString(),
+                        senderId = cfg.selfPeer.peerId,
+                        senderName = "To All ($succeeded)",
+                        type = "sound",
+                        label = "Ding All"
+                    )
+                )
+                app.requestWidgetRefresh()
+                val suffix = if (failed > 0) " · $failed offline" else ""
+                localTransient.update { it.copy(statusBanner = "Dinged $succeeded device${if (succeeded > 1) "s" else ""}$suffix", error = null) }
+            } else {
+                localTransient.update { it.copy(error = "All household devices are currently offline", statusBanner = null) }
+            }
+        }
+    }
+
+    fun sendUrgentAll() {
+        app.triggerEmergencyBroadcast { msg, isError ->
+            if (isError) {
+                localTransient.update { it.copy(error = msg, statusBanner = null) }
+            } else {
+                localTransient.update { it.copy(statusBanner = msg, error = null) }
+            }
+        }
+    }
+
+    fun sendQuickPersonAlert() {
+        val target = _uiState.value.quickTargetPeer
+        if (target == null) {
+            val selfPeer = _uiState.value.peers.firstOrNull { it.isSelf }
+            if (selfPeer != null) sendDefaultAlert(selfPeer)
+            return
+        }
+        sendDefaultAlert(target)
+    }
+
+    fun stopUrgentRing() {
+        audioPlayback.stopUrgentPlayback()
     }
 
     fun sendCustomAlert(targetPeer: UiPeer, alertId: String) {
@@ -380,6 +519,7 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
                 houseId = cfg.house?.houseId
             )
             result.onSuccess {
+                dataStore.incrementPeerDingCount(targetPeer.peerId)
                 dataStore.appendHistory(
                     HistoryAlert(
                         id = UUID.randomUUID().toString(),
@@ -390,10 +530,10 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
                         audioData = Base64.encodeToString(alert.audioData, Base64.NO_WRAP)
                     )
                 )
-                DingGlanceWidget.refreshAll(app)
+                app.requestWidgetRefresh()
                 localTransient.update { it.copy(statusBanner = "Sent \"${alert.name}\" to ${targetPeer.peerName}", error = null) }
             }.onFailure { err ->
-                localTransient.update { it.copy(error = err.message ?: "Could not reach ${targetPeer.peerName}") }
+                localTransient.update { it.copy(error = PeerClient.friendlyError(err, targetPeer.peerName), statusBanner = null) }
             }
         }
     }
@@ -450,6 +590,7 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
                 houseId = cfg.house?.houseId
             )
             result.onSuccess {
+                dataStore.incrementPeerDingCount(targetPeer.peerId)
                 dataStore.appendHistory(
                     HistoryAlert(
                         id = UUID.randomUUID().toString(),
@@ -460,10 +601,10 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
                         audioData = b64
                     )
                 )
-                DingGlanceWidget.refreshAll(app)
+                app.requestWidgetRefresh()
                 localTransient.update { it.copy(statusBanner = "Sent voice note to ${targetPeer.peerName}", error = null) }
             }.onFailure { err ->
-                localTransient.update { it.copy(error = err.message ?: "Failed to send voice clip") }
+                localTransient.update { it.copy(error = PeerClient.friendlyError(err, targetPeer.peerName), statusBanner = null) }
             }
         }
     }
@@ -651,22 +792,130 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private suspend fun broadcastHouseSync(updatedConfig: com.household.alert.protocol.AppConfig, newPlainPin: String? = null) {
+        val house = updatedConfig.house ?: return
+        val sync = WsMessage.HouseSync(
+            houseId = house.houseId,
+            houseName = house.houseName,
+            ownerPeerId = house.ownerPeerId,
+            adminPeerIds = house.adminPeerIds,
+            pinHash = house.pinHash,
+            plainPin = newPlainPin,
+            senderId = updatedConfig.selfPeer.peerId
+        )
+        val livePeers = _uiState.value.peers.filter { !it.isSelf }
+        coroutineScope {
+            livePeers.map { p ->
+                async {
+                    peerClient.sendHouseSync(p.apiAddr, p.apiPort, sync)
+                }
+            }.awaitAll()
+        }
+    }
+
     fun renameHouse(newName: String) {
         if (newName.isBlank()) return
         viewModelScope.launch {
-            dataStore.renameHouse(newName)
-            discovery.announce()
-            DingGlanceWidget.refreshAll(app)
-            localTransient.update { it.copy(statusBanner = "House name updated") }
+            val updated = dataStore.renameHouse(newName)
+            if (updated == null) {
+                localTransient.update { it.copy(error = "Only House Owner or Admins can rename the house") }
+                return@launch
+            }
+            discovery.triggerPresenceBurst()
+            broadcastHouseSync(updated)
+            app.requestWidgetRefresh()
+            localTransient.update { it.copy(statusBanner = "House renamed cleanly across members", error = null) }
         }
+    }
+
+    fun togglePeerAdmin(peerId: String) {
+        viewModelScope.launch {
+            val updated = dataStore.togglePeerAdmin(peerId)
+            if (updated == null) {
+                localTransient.update { it.copy(error = "Only the House Owner can manage admins") }
+                return@launch
+            }
+            discovery.triggerPresenceBurst()
+            broadcastHouseSync(updated)
+            localTransient.update { it.copy(statusBanner = "Member permissions updated", error = null) }
+        }
+    }
+
+    fun setPinnedQuickPeer(peerId: String?) {
+        viewModelScope.launch {
+            dataStore.setPinnedQuickPeer(peerId)
+            app.requestWidgetRefresh()
+            localTransient.update {
+                it.copy(
+                    statusBanner = if (peerId == null) "Quick button set to auto-favorite" else "Quick button target updated",
+                    error = null
+                )
+            }
+        }
+    }
+
+    fun switchHouse(houseId: String) {
+        viewModelScope.launch {
+            runCatching { discovery.sendGoodbye() }
+            discovery.clearDiscoveredPeers()
+            val switched = dataStore.switchHouse(houseId)
+            if (switched != null) {
+                val (cfg, pin) = switched
+                discovery.triggerPresenceBurst()
+                app.requestWidgetRefresh()
+                localTransient.update {
+                    it.copy(
+                        pin = pin,
+                        statusBanner = "Switched to ${cfg.house?.houseName ?: "house"}",
+                        error = null
+                    )
+                }
+            }
+        }
+    }
+
+    fun addAnotherHouse() {
+        viewModelScope.launch {
+            runCatching { discovery.sendGoodbye() }
+            discovery.clearDiscoveredPeers()
+            dataStore.prepareAddAnotherHouse()
+            localTransient.update { it.copy(pin = "", error = null, statusBanner = null) }
+            app.requestWidgetRefresh()
+        }
+    }
+
+    fun forgetSavedHouse(houseId: String) {
+        viewModelScope.launch {
+            val currentId = _uiState.value.houseId
+            if (currentId == houseId) {
+                runCatching { discovery.sendGoodbye() }
+                discovery.clearDiscoveredPeers()
+            }
+            dataStore.forgetSavedHouse(houseId)
+            val newPin = dataStore.loadPin()
+            discovery.triggerPresenceBurst()
+            app.requestWidgetRefresh()
+            localTransient.update { it.copy(pin = newPin, statusBanner = "Removed saved house", error = null) }
+        }
+    }
+
+    fun completeTutorial() {
+        viewModelScope.launch {
+            dataStore.setTutorialCompleted(true)
+            localTransient.update { it.copy(showTutorialOverlay = false) }
+        }
+    }
+
+    fun openTutorial() {
+        localTransient.update { it.copy(showTutorialOverlay = true) }
     }
 
     fun refreshPeers() {
         viewModelScope.launch {
             localTransient.update { it.copy(isScanning = true, error = null) }
             discovery.announce()
-            discovery.discoverPeers(timeoutMs = 1800L)
-            DingGlanceWidget.refreshAll(app)
+            discovery.discoverPeers(timeoutMs = 1600L)
+            app.requestWidgetRefresh()
             val onlineCount = _uiState.value.peers.count { it.isOnline }
             localTransient.update {
                 it.copy(
@@ -681,26 +930,32 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
         glassBlur: Float? = null,
         glassTransparency: Float? = null,
         accentTint: String? = null,
-        widgetCompact: Boolean? = null
+        widgetCompact: Boolean? = null,
+        glassStyle: String? = null
     ) {
         viewModelScope.launch {
-            dataStore.updateAppearance(glassBlur, glassTransparency, accentTint, widgetCompact)
-            DingGlanceWidget.refreshAll(app)
+            dataStore.updateAppearance(glassBlur, glassTransparency, accentTint, widgetCompact, glassStyle)
+            app.requestWidgetRefresh()
         }
     }
 
     fun changePin(newPin: String) {
         if (newPin.length != 4 || newPin.any { !it.isDigit() }) return
         viewModelScope.launch {
-            dataStore.changePin(newPin)
-            localTransient.update { it.copy(pin = newPin, statusBanner = "House PIN updated") }
+            val updated = dataStore.changePin(newPin)
+            if (updated == null) {
+                localTransient.update { it.copy(error = "Only House Owner or Admins can change PIN") }
+                return@launch
+            }
+            broadcastHouseSync(updated, newPin)
+            localTransient.update { it.copy(pin = newPin, statusBanner = "House PIN updated across members", error = null) }
         }
     }
 
     fun clearHistory() {
         viewModelScope.launch {
             dataStore.clearHistory()
-            DingGlanceWidget.refreshAll(app)
+            app.requestWidgetRefresh()
         }
     }
 
@@ -710,7 +965,7 @@ class HouseViewModel(application: Application) : AndroidViewModel(application) {
             discovery.clearDiscoveredPeers()
             dataStore.leaveHouse()
             localTransient.update { it.copy(pin = "", error = null, statusBanner = null) }
-            DingGlanceWidget.refreshAll(app)
+            app.requestWidgetRefresh()
         }
     }
 }

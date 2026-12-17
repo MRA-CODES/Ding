@@ -30,6 +30,8 @@ use alert_widget::{
     },
 };
 
+static ALLOW_EXIT: AtomicBool = AtomicBool::new(false);
+
 #[derive(Clone)]
 struct AppState {
     discovery: Arc<DiscoveryService>,
@@ -133,12 +135,14 @@ async fn create_house(
     pin: String,
     device_name: String,
 ) -> Result<HouseCreateResult, String> {
+    let _ = state.discovery.send_goodbye().await;
+    state.discovery.clear_discovered_peers();
     let result = state
         .config
         .create_house(house_name, pin, device_name)
         .await
         .map_err(|e| e.to_string())?;
-    let _ = state.discovery.announce().await;
+    state.discovery.trigger_presence_burst().await;
     Ok(result)
 }
 
@@ -147,88 +151,152 @@ async fn join_house(
     state: tauri::State<'_, AppState>,
     pin: String,
     device_name: String,
+    preferred_house_id: Option<String>,
 ) -> Result<HouseJoinResult, String> {
-    let mut discovered = state.discovery.get_known_peers();
-    if discovered.is_empty() {
-        if let Ok(found) = state.discovery.discover_peers(1500).await {
-            discovered = found;
+    let clean_pin = pin.trim().to_string();
+    let clean_name = device_name.trim().to_string();
+
+    // Always perform a fresh UDP discovery scan so newly created houses / updated IPs are seen
+    let mut candidates = state.discovery.discover_peers(1400).await.unwrap_or_default();
+    for known in state.discovery.get_known_peers() {
+        if !candidates.iter().any(|p| p.peer_id == known.peer_id) {
+            candidates.push(known);
+        }
+    }
+    candidates.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+
+    if candidates.is_empty() {
+        return Err("No household devices found on Wi-Fi. Click Scan Network or create a new house.".to_string());
+    }
+
+    let cfg = state.config.load().map_err(|e| e.to_string())?;
+
+    // Group candidates by house_id preserving newest-first order
+    let mut house_ids: Vec<uuid::Uuid> = Vec::new();
+    for p in &candidates {
+        if !house_ids.contains(&p.house_id) {
+            house_ids.push(p.house_id);
         }
     }
 
-    if let Some(target) = discovered.first().cloned() {
-        let cfg = state.config.load().map_err(|e| e.to_string())?;
-        let pin_hash = alert_widget::protocol::hash_pin(
-            &pin,
-            &target.house_id,
-            target.house_id.as_bytes(),
-        );
-        let req = alert_widget::protocol::HandshakeRequest {
-            house_id: target.house_id,
-            peer_id: cfg.self_peer.peer_id,
-            peer_name: device_name.clone(),
-            peer_type: cfg.self_peer.peer_type,
-            pin_hash,
-            timestamp: chrono::Utc::now(),
-            nonce: uuid::Uuid::new_v4().to_string(),
-        };
+    let preferred_uuid = preferred_house_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| uuid::Uuid::parse_str(s).ok());
 
-        let host = target.api_addr.to_string();
-        let raw_resp = alert_widget::messaging::send_http_json_post(
-            &host,
-            target.api_port,
-            "/handshake",
-            &req,
-        )
-        .await
-        .map_err(|e| format!("Failed to reach peer {}:{}: {}", host, target.api_port, e))?;
+    let house_order: Vec<uuid::Uuid> = match preferred_uuid {
+        Some(pref) if house_ids.contains(&pref) => vec![pref],
+        _ => house_ids,
+    };
 
-        let resp: alert_widget::protocol::HandshakeResponse =
-            serde_json::from_str(&raw_resp)
-                .map_err(|e| format!("Invalid handshake response: {}", e))?;
-
-        if !resp.success {
-            return Err(resp.error.unwrap_or_else(|| "Invalid PIN".to_string()));
-        }
-
-        let house_name = resp.house_name.unwrap_or_else(|| target.house_name.clone());
-        let same_house_peers: Vec<DiscoveryPeerInfo> = discovered
-            .into_iter()
-            .filter(|p| p.house_id == target.house_id)
+    let mut last_error: Option<String> = None;
+    for h_id in house_order {
+        let group_peers: Vec<DiscoveryPeerInfo> = candidates
+            .iter()
+            .filter(|p| p.house_id == h_id)
+            .cloned()
             .collect();
 
-        let result = state
-            .config
-            .save_joined_house(
-                target.house_id,
-                house_name,
-                pin,
-                device_name,
-                same_house_peers,
+        for target in &group_peers {
+            let pin_hash = alert_widget::protocol::hash_pin(
+                &clean_pin,
+                &target.house_id,
+                target.house_id.as_bytes(),
+            );
+            let req = alert_widget::protocol::HandshakeRequest {
+                house_id: target.house_id,
+                peer_id: cfg.self_peer.peer_id,
+                peer_name: clean_name.clone(),
+                peer_type: cfg.self_peer.peer_type,
+                pin_hash,
+                timestamp: chrono::Utc::now(),
+                nonce: uuid::Uuid::new_v4().to_string(),
+            };
+
+            let host = target.api_addr.to_string();
+            let raw_resp = match alert_widget::messaging::send_http_json_post(
+                &host,
+                target.api_port,
+                "/handshake",
+                &req,
             )
             .await
-            .map_err(|e| e.to_string())?;
+            {
+                Ok(raw) => raw,
+                Err(e) => {
+                    last_error = Some(alert_widget::messaging::friendly_network_error(
+                        &e,
+                        Some(&target.peer_name),
+                    ));
+                    continue;
+                }
+            };
 
-        let _ = state.discovery.announce().await;
-        return Ok(result);
+            let resp: alert_widget::protocol::HandshakeResponse =
+                match serde_json::from_str(&raw_resp) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_error = Some(format!("Invalid handshake response: {}", e));
+                        continue;
+                    }
+                };
+
+            if !resp.success {
+                last_error = Some(resp.error.unwrap_or_else(|| "Invalid PIN".to_string()));
+                // This house explicitly rejected the PIN; stop checking other peers in the same house
+                break;
+            }
+
+            let house_name = resp.house_name.unwrap_or_else(|| target.house_name.clone());
+            let owner_peer_id = resp.owner_peer_id.or(target.owner_peer_id);
+            let admin_peer_ids = if !resp.admin_peer_ids.is_empty() {
+                resp.admin_peer_ids
+            } else {
+                target.admin_peer_ids.clone()
+            };
+
+            let result = state
+                .config
+                .save_joined_house(
+                    target.house_id,
+                    house_name,
+                    clean_pin,
+                    clean_name,
+                    group_peers,
+                    owner_peer_id,
+                    admin_peer_ids,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+
+            state.discovery.trigger_presence_burst().await;
+            return Ok(result);
+        }
     }
 
-    let result = state
-        .config
-        .join_house(pin, device_name)
-        .await
-        .map_err(|e| e.to_string())?;
-    let _ = state.discovery.announce().await;
-    Ok(result)
+    Err(last_error.unwrap_or_else(|| "Invalid PIN".to_string()))
 }
 
 #[tauri::command]
 async fn change_pin(state: tauri::State<'_, AppState>, new_pin: String) -> Result<(), String> {
-    state.config.change_pin(new_pin).await.map_err(|e| e.to_string())
+    let updated = state
+        .config
+        .change_pin(new_pin.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    state
+        .message_handler
+        .broadcast_house_sync(&updated, Some(new_pin))
+        .await;
+    Ok(())
 }
 
 #[tauri::command]
 async fn update_self_name(state: tauri::State<'_, AppState>, name: String) -> Result<(), String> {
-    state.config.update_self_name(name).await.map_err(|e| e.to_string())
+    state.config.update_self_name(name).await.map_err(|e| e.to_string())?;
+    let _ = state.discovery.announce().await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -243,14 +311,109 @@ async fn remove_peer(state: tauri::State<'_, AppState>, peer_id: String) -> Resu
 
 #[tauri::command]
 async fn rename_house(state: tauri::State<'_, AppState>, house_name: String) -> Result<(), String> {
-    state.config.rename_house(house_name).await.map_err(|e| e.to_string())?;
-    let _ = state.discovery.announce().await;
+    let updated = state
+        .config
+        .rename_house(house_name)
+        .await
+        .map_err(|e| e.to_string())?;
+    state.message_handler.broadcast_house_sync(&updated, None).await;
+    state.discovery.trigger_presence_burst().await;
     Ok(())
+}
+
+#[tauri::command]
+async fn toggle_peer_admin(state: tauri::State<'_, AppState>, peer_id: String) -> Result<AppConfig, String> {
+    let peer_uuid = uuid::Uuid::parse_str(&peer_id).map_err(|e| e.to_string())?;
+    let updated = state
+        .config
+        .toggle_peer_admin(peer_uuid)
+        .await
+        .map_err(|e| e.to_string())?;
+    state.message_handler.broadcast_house_sync(&updated, None).await;
+    state.discovery.trigger_presence_burst().await;
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn switch_house(state: tauri::State<'_, AppState>, house_id: String) -> Result<AppConfig, String> {
+    let target_id = uuid::Uuid::parse_str(&house_id).map_err(|e| e.to_string())?;
+    let _ = state.discovery.send_goodbye().await;
+    state.discovery.clear_discovered_peers();
+    let switched = state
+        .config
+        .switch_house(target_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Saved house not found".to_string())?;
+    state.discovery.trigger_presence_burst().await;
+    Ok(switched.0)
+}
+
+#[tauri::command]
+async fn prepare_add_another_house(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let _ = state.discovery.send_goodbye().await;
+    state.discovery.clear_discovered_peers();
+    state
+        .config
+        .prepare_add_another_house()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn forget_saved_house(state: tauri::State<'_, AppState>, house_id: String) -> Result<AppConfig, String> {
+    let target_id = uuid::Uuid::parse_str(&house_id).map_err(|e| e.to_string())?;
+    if let Ok(cfg) = state.config.load() {
+        if cfg.house.as_ref().map(|h| h.house_id) == Some(target_id) {
+            let _ = state.discovery.send_goodbye().await;
+            state.discovery.clear_discovered_peers();
+        }
+    }
+    let updated = state
+        .config
+        .forget_saved_house(target_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    state.discovery.trigger_presence_burst().await;
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn set_pinned_quick_peer(state: tauri::State<'_, AppState>, peer_id: Option<String>) -> Result<(), String> {
+    let parsed = match peer_id {
+        Some(s) if !s.trim().is_empty() => Some(uuid::Uuid::parse_str(&s).map_err(|e| e.to_string())?),
+        _ => None,
+    };
+    state
+        .config
+        .set_pinned_quick_peer(parsed)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_tutorial_completed(state: tauri::State<'_, AppState>, completed: bool) -> Result<(), String> {
+    state
+        .config
+        .set_tutorial_completed(completed)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_online_peer_ids(state: tauri::State<'_, AppState>) -> Result<Vec<String>, String> {
+    Ok(state
+        .discovery
+        .get_known_peers()
+        .into_iter()
+        .map(|p| p.peer_id.to_string())
+        .collect())
 }
 
 #[tauri::command]
 async fn leave_house(state: tauri::State<'_, AppState>) -> Result<(), String> {
     let _ = state.discovery.send_goodbye().await;
+    state.discovery.clear_discovered_peers();
     state.config.leave_house().await.map_err(|e| e.to_string())
 }
 
@@ -337,6 +500,22 @@ async fn send_default_alert(state: tauri::State<'_, AppState>, target_peer_id: S
 }
 
 #[tauri::command]
+async fn send_urgent_alert(state: tauri::State<'_, AppState>, target_peer_id: String) -> Result<(), String> {
+    state.message_handler.send_urgent_alert(target_peer_id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn stop_urgent_playback(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    state.message_handler.stop_urgent();
+    Ok(())
+}
+
+#[tauri::command]
+async fn play_urgent_sound(app: AppHandle, state: tauri::State<'_, AppState>, volume: f32) -> Result<(), String> {
+    state.audio.play_urgent_10s(volume, Some(app)).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn send_custom_alert(
     state: tauri::State<'_, AppState>,
     target_peer_id: String,
@@ -368,10 +547,11 @@ async fn update_appearance(
     glass_darkness: f32,
     accent_color: String,
     card_density: String,
+    glass_style: Option<String>,
 ) -> Result<(), String> {
     state
         .config
-        .update_appearance(glass_blur, glass_darkness, accent_color, card_density)
+        .update_appearance(glass_blur, glass_darkness, accent_color, card_density, glass_style)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -379,6 +559,12 @@ async fn update_appearance(
         let _ = update_acrylic_tint(&window, glass_blur, glass_darkness);
     }
     Ok(())
+}
+
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    ALLOW_EXIT.store(true, Ordering::SeqCst);
+    app.exit(0);
 }
 
 #[tauri::command]
@@ -491,6 +677,7 @@ fn main() {
                         }
                     }
                     "quit" => {
+                        ALLOW_EXIT.store(true, Ordering::SeqCst);
                         app.exit(0);
                     }
                     _ => {}
@@ -559,10 +746,17 @@ fn main() {
                     set_widget_always_on_top(&window, on_top);
                 }
                 trim_working_set();
-                let mut interval = tokio::time::interval(Duration::from_secs(60));
+                let mut interval = tokio::time::interval(Duration::from_secs(300));
                 loop {
                     interval.tick().await;
-                    trim_working_set();
+                    // Only trim when hidden to tray so visible widget buttons never wake from cold paging
+                    let is_visible = app_handle
+                        .get_webview_window("main")
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(true);
+                    if !is_visible {
+                        trim_working_set();
+                    }
                 }
             });
             
@@ -581,6 +775,13 @@ fn main() {
             rename_peer,
             remove_peer,
             rename_house,
+            toggle_peer_admin,
+            switch_house,
+            prepare_add_another_house,
+            forget_saved_house,
+            set_pinned_quick_peer,
+            set_tutorial_completed,
+            get_online_peer_ids,
             leave_house,
             update_behavior_settings,
             get_system_integration_status,
@@ -590,6 +791,9 @@ fn main() {
             stop_recording,
             send_voice_clip,
             send_default_alert,
+            send_urgent_alert,
+            stop_urgent_playback,
+            play_urgent_sound,
             send_custom_alert,
             play_audio,
             play_default_sound,
@@ -601,6 +805,7 @@ fn main() {
             save_alert_history,
             set_window_size,
             save_window_size,
+            quit_app,
         ])
         .on_window_event(|window, event| {
             match event {
@@ -632,7 +837,9 @@ fn main() {
         .expect("Error while building tauri application")
         .run(|_app_handle, event| {
             if let tauri::RunEvent::ExitRequested { api, .. } = event {
-                api.prevent_exit();
+                if !ALLOW_EXIT.load(Ordering::SeqCst) {
+                    api.prevent_exit();
+                }
             }
         });
 }

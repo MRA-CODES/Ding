@@ -11,7 +11,12 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 // Re-export protocol types needed by the app
-pub use crate::protocol::{AppConfig, CustomAlert, HouseConfig, PeerConfig, PeerType, Theme, UserSettings};
+pub use crate::protocol::{
+    AppConfig, CustomAlert, HouseConfig, PeerConfig, PeerType, SavedHouseProfile, Theme,
+    UserSettings, WsMessage,
+};
+
+pub const MAX_SAVED_HOUSES: usize = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WifiInfo {
@@ -91,6 +96,50 @@ impl ConfigStore {
         Ok(())
     }
     
+    fn merge_into_saved_houses(config: &AppConfig, plain_pin: &str) -> Vec<SavedHouseProfile> {
+        let Some(active) = &config.house else {
+            return config.saved_houses.iter().take(MAX_SAVED_HOUSES).cloned().collect();
+        };
+        let existing_pin = config
+            .saved_houses
+            .iter()
+            .find(|s| s.house.house_id == active.house_id)
+            .map(|s| s.plain_pin.as_str())
+            .unwrap_or("");
+        let resolved_pin = if !plain_pin.is_empty() {
+            plain_pin.to_string()
+        } else {
+            existing_pin.to_string()
+        };
+        let entry = SavedHouseProfile {
+            house: active.clone(),
+            plain_pin: resolved_pin,
+            known_peers: config.known_peers.clone(),
+            custom_alerts: config.custom_alerts.clone(),
+            last_used_at: Utc::now(),
+        };
+        let mut out = vec![entry];
+        for s in &config.saved_houses {
+            if s.house.house_id != active.house_id && out.len() < MAX_SAVED_HOUSES {
+                out.push(s.clone());
+            }
+        }
+        out
+    }
+
+    pub fn active_plain_pin(&self) -> String {
+        self.load()
+            .ok()
+            .and_then(|c| {
+                let hid = c.house.as_ref()?.house_id;
+                c.saved_houses
+                    .into_iter()
+                    .find(|s| s.house.house_id == hid)
+                    .map(|s| s.plain_pin)
+            })
+            .unwrap_or_default()
+    }
+
     pub async fn create_house(
         &self,
         house_name: String,
@@ -98,27 +147,33 @@ impl ConfigStore {
         device_name: String,
     ) -> Result<HouseCreateResult> {
         let mut config = self.load()?;
-        
+        let prev_pin = self.active_plain_pin();
+        config.saved_houses = Self::merge_into_saved_houses(&config, &prev_pin);
+
         let house_id = Uuid::new_v4();
-        // Use house_id bytes (16-byte UUIDv4) as deterministic per-house salt so LAN peers
-        // discovering house_id can derive the matching PBKDF2 key during /handshake.
         let salt = house_id.as_bytes().to_vec();
         let pin_hash = crate::protocol::hash_pin(&pin, &house_id, &salt);
-        
+        let owner_id = config.self_peer.peer_id;
+
         config.house = Some(HouseConfig {
             house_id,
             house_name: house_name.clone(),
             pin_hash,
             pin_salt: salt,
+            owner_peer_id: Some(owner_id),
+            admin_peer_ids: vec![owner_id],
             created_at: Utc::now(),
             updated_at: Utc::now(),
         });
-        
+
         config.self_peer.peer_name = device_name;
         config.self_peer.last_seen = Utc::now();
-        
+        config.known_peers.clear();
+        config.settings.pinned_quick_peer_id = None;
+        config.saved_houses = Self::merge_into_saved_houses(&config, &pin);
+
         self.save(&config)?;
-        
+
         Ok(HouseCreateResult {
             house_id,
             house_name,
@@ -132,23 +187,44 @@ impl ConfigStore {
         pin: String,
         device_name: String,
         peers: Vec<crate::discovery::PeerInfo>,
+        owner_peer_id: Option<Uuid>,
+        admin_peer_ids: Vec<Uuid>,
     ) -> Result<HouseJoinResult> {
         let mut config = self.load()?;
+        let prev_pin = self.active_plain_pin();
+        config.saved_houses = Self::merge_into_saved_houses(&config, &prev_pin);
+
+        let existing_saved = config
+            .saved_houses
+            .iter()
+            .find(|s| s.house.house_id == house_id)
+            .cloned();
 
         let salt = house_id.as_bytes().to_vec();
         let pin_hash = crate::protocol::hash_pin(&pin, &house_id, &salt);
+
+        let resolved_owner = owner_peer_id.or_else(|| existing_saved.as_ref().and_then(|s| s.house.owner_peer_id));
+        let resolved_admins = if !admin_peer_ids.is_empty() {
+            admin_peer_ids
+        } else {
+            existing_saved.as_ref().map(|s| s.house.admin_peer_ids.clone()).unwrap_or_default()
+        };
 
         config.house = Some(HouseConfig {
             house_id,
             house_name: house_name.clone(),
             pin_hash,
             pin_salt: salt,
-            created_at: Utc::now(),
+            owner_peer_id: resolved_owner,
+            admin_peer_ids: resolved_admins,
+            created_at: existing_saved.as_ref().map(|s| s.house.created_at).unwrap_or_else(Utc::now),
             updated_at: Utc::now(),
         });
 
         config.self_peer.peer_name = device_name;
         config.self_peer.last_seen = Utc::now();
+        config.known_peers = existing_saved.map(|s| s.known_peers).unwrap_or_default();
+        config.settings.pinned_quick_peer_id = None;
 
         for peer in &peers {
             if peer.peer_id != config.self_peer.peer_id {
@@ -167,6 +243,7 @@ impl ConfigStore {
             }
         }
 
+        config.saved_houses = Self::merge_into_saved_houses(&config, &pin);
         self.save(&config)?;
 
         Ok(HouseJoinResult {
@@ -174,6 +251,59 @@ impl ConfigStore {
             house_name,
             peers,
         })
+    }
+
+    pub async fn prepare_add_another_house(&self) -> Result<()> {
+        let mut config = self.load()?;
+        let prev_pin = self.active_plain_pin();
+        config.saved_houses = Self::merge_into_saved_houses(&config, &prev_pin);
+        config.house = None;
+        config.known_peers.clear();
+        config.settings.pinned_quick_peer_id = None;
+        self.save(&config)?;
+        Ok(())
+    }
+
+    pub async fn switch_house(&self, house_id: Uuid) -> Result<Option<(AppConfig, String)>> {
+        let mut config = self.load()?;
+        let prev_pin = self.active_plain_pin();
+        let all_saved = Self::merge_into_saved_houses(&config, &prev_pin);
+        let Some(target) = all_saved.iter().find(|s| s.house.house_id == house_id).cloned() else {
+            return Ok(None);
+        };
+        config.house = Some(target.house.clone());
+        config.known_peers = target.known_peers.clone();
+        if !target.custom_alerts.is_empty() {
+            config.custom_alerts = target.custom_alerts.clone();
+        }
+        config.settings.pinned_quick_peer_id = None;
+        config.saved_houses = all_saved;
+        config.saved_houses = Self::merge_into_saved_houses(&config, &target.plain_pin);
+        self.save(&config)?;
+        Ok(Some((config, target.plain_pin)))
+    }
+
+    pub async fn forget_saved_house(&self, house_id: Uuid) -> Result<AppConfig> {
+        let mut config = self.load()?;
+        let remaining: Vec<SavedHouseProfile> = config
+            .saved_houses
+            .into_iter()
+            .filter(|s| s.house.house_id != house_id)
+            .collect();
+        config.saved_houses = remaining.clone();
+        if config.house.as_ref().map(|h| h.house_id) == Some(house_id) {
+            if let Some(next) = remaining.first().cloned() {
+                config.house = Some(next.house);
+                config.known_peers = next.known_peers;
+                config.custom_alerts = next.custom_alerts;
+            } else {
+                config.house = None;
+                config.known_peers.clear();
+            }
+            config.settings.pinned_quick_peer_id = None;
+        }
+        self.save(&config)?;
+        Ok(config)
     }
     
     pub async fn join_house(
@@ -207,16 +337,22 @@ impl ConfigStore {
         }
     }
     
-    pub async fn change_pin(&self, new_pin: String) -> Result<()> {
+    pub async fn change_pin(&self, new_pin: String) -> Result<AppConfig> {
         let mut config = self.load()?;
-        if let Some(house) = &mut config.house {
-            let salt = house.house_id.as_bytes().to_vec();
-            house.pin_hash = crate::protocol::hash_pin(&new_pin, &house.house_id, &salt);
-            house.pin_salt = salt;
-            house.updated_at = Utc::now();
-            self.save(&config)?;
+        let self_id = config.self_peer.peer_id;
+        let Some(house) = &mut config.house else {
+            return Err(anyhow::anyhow!("No active house"));
+        };
+        if !house.can_edit(&self_id) {
+            return Err(anyhow::anyhow!("Only the House Owner or Admins can change the PIN"));
         }
-        Ok(())
+        let salt = house.house_id.as_bytes().to_vec();
+        house.pin_hash = crate::protocol::hash_pin(&new_pin, &house.house_id, &salt);
+        house.pin_salt = salt;
+        house.updated_at = Utc::now();
+        config.saved_houses = Self::merge_into_saved_houses(&config, &new_pin);
+        self.save(&config)?;
+        Ok(config)
     }
     
     pub async fn update_self_name(&self, name: String) -> Result<()> {
@@ -246,24 +382,155 @@ impl ConfigStore {
         Ok(())
     }
 
-    pub async fn rename_house(&self, house_name: String) -> Result<()> {
+    pub async fn rename_house(&self, house_name: String) -> Result<AppConfig> {
         let trimmed = house_name.trim().to_string();
         if trimmed.is_empty() {
             return Err(anyhow::anyhow!("House name cannot be empty"));
         }
         let mut config = self.load()?;
-        if let Some(house) = &mut config.house {
-            house.house_name = trimmed;
-            house.updated_at = Utc::now();
-            self.save(&config)?;
+        let self_id = config.self_peer.peer_id;
+        let Some(house) = &mut config.house else {
+            return Err(anyhow::anyhow!("No active house"));
+        };
+        if !house.can_edit(&self_id) {
+            return Err(anyhow::anyhow!("Only the House Owner or Admins can rename the house"));
         }
+        house.house_name = trimmed;
+        house.updated_at = Utc::now();
+        let pin = self.active_plain_pin();
+        config.saved_houses = Self::merge_into_saved_houses(&config, &pin);
+        self.save(&config)?;
+        Ok(config)
+    }
+
+    pub async fn toggle_peer_admin(&self, target_peer_id: Uuid) -> Result<AppConfig> {
+        let mut config = self.load()?;
+        let self_id = config.self_peer.peer_id;
+        let Some(house) = &mut config.house else {
+            return Err(anyhow::anyhow!("No active house"));
+        };
+        if house.owner_peer_id.is_some() && house.owner_peer_id != Some(self_id) {
+            return Err(anyhow::anyhow!("Only the House Owner can manage admins"));
+        }
+        if target_peer_id == self_id || house.owner_peer_id == Some(target_peer_id) {
+            return Ok(config);
+        }
+        if let Some(pos) = house.admin_peer_ids.iter().position(|id| *id == target_peer_id) {
+            house.admin_peer_ids.remove(pos);
+        } else {
+            house.admin_peer_ids.push(target_peer_id);
+        }
+        house.updated_at = Utc::now();
+        let pin = self.active_plain_pin();
+        config.saved_houses = Self::merge_into_saved_houses(&config, &pin);
+        self.save(&config)?;
+        Ok(config)
+    }
+
+    pub async fn apply_remote_house_sync(&self, sync: &WsMessage) -> Result<Option<AppConfig>> {
+        let WsMessage::HouseSync {
+            house_id,
+            house_name,
+            owner_peer_id,
+            admin_peer_ids,
+            pin_hash,
+            plain_pin,
+            sender_id,
+            ..
+        } = sync
+        else {
+            return Ok(None);
+        };
+
+        let mut config = self.load()?;
+        let Some(house) = &mut config.house else {
+            return Ok(None);
+        };
+        if house.house_id != *house_id {
+            return Ok(None);
+        }
+
+        let allowed = house.owner_peer_id.is_none()
+            || house.owner_peer_id == Some(*sender_id)
+            || house.admin_peer_ids.contains(sender_id)
+            || *sender_id == *owner_peer_id;
+        if !allowed {
+            return Ok(None);
+        }
+
+        if !house_name.trim().is_empty() {
+            house.house_name = house_name.trim().to_string();
+        }
+        house.owner_peer_id = Some(*owner_peer_id);
+        house.admin_peer_ids = admin_peer_ids.clone();
+        if let Some(ph) = pin_hash {
+            house.pin_hash = ph.clone();
+        }
+        house.updated_at = Utc::now();
+
+        let next_pin = plain_pin
+            .as_ref()
+            .filter(|p| p.len() == 4)
+            .cloned()
+            .unwrap_or_else(|| self.active_plain_pin());
+        config.saved_houses = Self::merge_into_saved_houses(&config, &next_pin);
+        self.save(&config)?;
+        Ok(Some(config))
+    }
+
+    pub async fn set_pinned_quick_peer(&self, peer_id: Option<Uuid>) -> Result<()> {
+        let mut config = self.load()?;
+        config.settings.pinned_quick_peer_id = peer_id;
+        self.save(&config)?;
         Ok(())
+    }
+
+    pub async fn increment_peer_ding_count(&self, peer_id: Uuid) -> Result<()> {
+        let mut config = self.load()?;
+        if peer_id == config.self_peer.peer_id {
+            return Ok(());
+        }
+        *config.peer_ding_counts.entry(peer_id).or_insert(0) += 1;
+        self.save(&config)?;
+        Ok(())
+    }
+
+    pub async fn set_tutorial_completed(&self, completed: bool) -> Result<()> {
+        let mut config = self.load()?;
+        config.settings.tutorial_completed = completed;
+        self.save(&config)?;
+        Ok(())
+    }
+
+    pub fn resolve_quick_target_peer_id(config: &AppConfig, candidates: &[Uuid]) -> Option<Uuid> {
+        let others: Vec<Uuid> = candidates
+            .iter()
+            .copied()
+            .filter(|id| *id != config.self_peer.peer_id)
+            .collect();
+        if others.is_empty() {
+            return None;
+        }
+        if let Some(pinned) = config.settings.pinned_quick_peer_id {
+            return others.iter().copied().find(|id| *id == pinned).or(Some(pinned));
+        }
+        // Only if never set: return the most-dinged recipient
+        others
+            .iter()
+            .copied()
+            .max_by_key(|id| config.peer_ding_counts.get(id).copied().unwrap_or(0))
+            .or_else(|| others.first().copied())
     }
 
     pub async fn leave_house(&self) -> Result<()> {
         let mut config = self.load()?;
+        if let Some(active) = &config.house {
+            let active_id = active.house_id;
+            config.saved_houses.retain(|s| s.house.house_id != active_id);
+        }
         config.house = None;
         config.known_peers.clear();
+        config.settings.pinned_quick_peer_id = None;
         self.save(&config)?;
         let history_path = self.config_path.with_file_name("history.json");
         if history_path.exists() {
@@ -301,12 +568,20 @@ impl ConfigStore {
         glass_darkness: f32,
         accent_color: String,
         card_density: String,
+        glass_style: Option<String>,
     ) -> Result<()> {
         let mut config = self.load()?;
         config.settings.glass_blur = glass_blur.min(40);
         config.settings.glass_darkness = glass_darkness.clamp(0.15, 0.92);
         config.settings.accent_color = accent_color;
         config.settings.card_density = card_density;
+        if let Some(style) = glass_style {
+            config.settings.glass_style = if style == "clear_glow" {
+                "clear_glow".to_string()
+            } else {
+                "frosted".to_string()
+            };
+        }
         self.save(&config)?;
         Ok(())
     }
@@ -367,7 +642,21 @@ impl ConfigStore {
     
     pub fn save_alert_history(&self, history: &[HistoryAlert]) -> Result<()> {
         let history_path = self.config_path.with_file_name("history.json");
-        let content = serde_json::to_string_pretty(history)?;
+        let compact: Vec<HistoryAlert> = history
+            .iter()
+            .take(20)
+            .enumerate()
+            .map(|(idx, h)| {
+                if idx >= 10 && h.audio_data.is_some() {
+                    let mut cloned = h.clone();
+                    cloned.audio_data = None;
+                    cloned
+                } else {
+                    h.clone()
+                }
+            })
+            .collect();
+        let content = serde_json::to_string_pretty(&compact)?;
         fs::write(history_path, content)?;
         Ok(())
     }

@@ -55,7 +55,9 @@ import java.util.concurrent.ConcurrentHashMap
 class HttpServer(
     private val dataStore: JsonDataStore,
     private val audioPlayback: AudioPlaybackManager,
-    private val onIncomingAlert: suspend (HistoryAlert) -> Unit
+    private val onIncomingAlert: suspend (HistoryAlert) -> Unit,
+    private val onHouseSynced: suspend () -> Unit = {},
+    private val onPeerActivity: suspend (peerId: String, srcIp: String) -> Unit = { _, _ -> }
 ) {
     companion object {
         private const val TAG = "DingHttpServer"
@@ -108,7 +110,24 @@ class HttpServer(
                                 call.respond(HttpStatusCode.BadRequest, "Invalid alert payload")
                                 return@post
                             }
-                            scope.launch { handleIncomingMessage(msg) }
+                            val remoteIp = runCatching { call.request.local.remoteHost }.getOrDefault("")
+                            scope.launch { handleIncomingMessage(msg, remoteIp) }
+                            call.respondText("OK")
+                        }
+
+                        post("/house-update") {
+                            val body = call.receiveText()
+                            val sync = runCatching {
+                                this@HttpServer.json.decodeFromString(WsMessage.HouseSync.serializer(), body)
+                            }.getOrNull()
+                            if (sync == null) {
+                                call.respond(HttpStatusCode.BadRequest, "Invalid house sync payload")
+                                return@post
+                            }
+                            val applied = dataStore.applyRemoteHouseSync(sync)
+                            if (applied != null) {
+                                scope.launch { onHouseSynced() }
+                            }
                             call.respondText("OK")
                         }
 
@@ -233,16 +252,17 @@ class HttpServer(
             success = true,
             sessionToken = PinCrypto.generateSessionToken(),
             houseName = house.houseName,
+            ownerPeerId = house.ownerPeerId.takeIf { it.isNotBlank() },
+            adminPeerIds = house.adminPeerIds,
             members = members,
             customAlerts = cfg.customAlerts
         )
     }
 
-    private suspend fun handleIncomingMessage(msg: WsMessage) {
+    private suspend fun handleIncomingMessage(msg: WsMessage, remoteIp: String = "") {
         val cfg = dataStore.loadConfig()
         val house = cfg.house ?: return
         val volume = cfg.settings.volume
-        val shouldPlay = cfg.settings.autoPlay && !cfg.settings.muted && volume > 0f
 
         when (msg) {
             is WsMessage.Alert -> {
@@ -254,12 +274,18 @@ class HttpServer(
                     Log.w(TAG, "Ignoring alert from non-member peer ${msg.senderId}")
                     return
                 }
+                if (msg.senderId != cfg.selfPeer.peerId) {
+                    onPeerActivity(msg.senderId, remoteIp)
+                }
+
+                val isUrgent = msg.urgent || msg.alertId == "urgent_10s"
+                val shouldPlay = cfg.settings.autoPlay && !cfg.settings.muted && volume > 0f
                 if (shouldPlay) {
                     runCatching {
-                        if (msg.audioData.isEmpty()) {
-                            audioPlayback.playDefaultDing(volume)
-                        } else {
-                            audioPlayback.playAudioBytes(msg.audioData, msg.format.name.lowercase(), volume)
+                        when {
+                            isUrgent -> audioPlayback.playUrgent10sAlert(volume)
+                            msg.audioData.isEmpty() -> audioPlayback.playDefaultDing(volume)
+                            else -> audioPlayback.playAudioBytes(msg.audioData, msg.format.name.lowercase(), volume)
                         }
                     }
                 }
@@ -267,8 +293,8 @@ class HttpServer(
                     id = UUID.randomUUID().toString(),
                     senderId = msg.senderId,
                     senderName = msg.senderName,
-                    type = "sound",
-                    label = msg.alertName,
+                    type = if (isUrgent) "urgent" else "sound",
+                    label = if (isUrgent) "Emergency" else msg.alertName,
                     timestamp = msg.timestamp,
                     audioData = if (msg.audioData.isEmpty()) null else Base64.encodeToString(msg.audioData, Base64.NO_WRAP)
                 )
@@ -285,6 +311,10 @@ class HttpServer(
                     Log.w(TAG, "Ignoring voice clip from non-member peer ${msg.senderId}")
                     return
                 }
+                if (msg.senderId != cfg.selfPeer.peerId) {
+                    onPeerActivity(msg.senderId, remoteIp)
+                }
+                val shouldPlay = cfg.settings.autoPlay && !cfg.settings.muted && volume > 0f
                 if (shouldPlay && msg.audioData.isNotEmpty()) {
                     runCatching {
                         audioPlayback.playAudioBytes(msg.audioData, msg.format.name.lowercase(), volume)
@@ -301,6 +331,13 @@ class HttpServer(
                 )
                 dataStore.appendHistory(historyItem)
                 onIncomingAlert(historyItem)
+            }
+
+            is WsMessage.HouseSync -> {
+                val applied = dataStore.applyRemoteHouseSync(msg)
+                if (applied != null) {
+                    onHouseSynced()
+                }
             }
 
             else -> Unit

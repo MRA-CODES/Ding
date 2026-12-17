@@ -10,6 +10,7 @@ import RecentAlerts from "@/components/RecentAlerts.vue"
 import ManageDrawer from "@/components/ManageDrawer.vue"
 import SettingsDrawer from "@/components/SettingsDrawer.vue"
 import OnboardingView from "@/components/OnboardingView.vue"
+import TutorialOverlay from "@/components/TutorialOverlay.vue"
 
 const houseStore = useHouseStore()
 
@@ -108,7 +109,7 @@ async function handleCreateHouse(payload: { name: string; pin: string; deviceNam
   }
 }
 
-async function handleJoinHouse(payload: { pin: string; deviceName: string }) {
+async function handleJoinHouse(payload: { pin: string; deviceName: string; preferredHouseId?: string | null }) {
   try {
     await houseStore.joinHouse(payload)
   } catch {
@@ -134,29 +135,119 @@ const currentView = computed(() => {
 <template>
   <div
     class="app"
-    :class="houseStore.cardDensity === 'compact' ? 'app--compact' : 'app--comfort'"
+    :class="[
+      houseStore.cardDensity === 'compact' ? 'app--compact' : 'app--comfort',
+      houseStore.glassStyle === 'clear_glow' ? 'app--clear-glow' : 'app--frosted'
+    ]"
     :style="themeVars"
     data-tauri-drag-region
     @mousedown.self="closeDrawer"
   >
     <!-- Main View -->
-    <div v-if="currentView === 'main'" class="main-view animate-fade-in" data-tauri-drag-region>
-      <Header
-        :house-name="houseStore.houseName"
-        :member-count="houseStore.peers.length"
-        :muted="houseStore.muted"
-        @manage-click="openManage('members')"
-        @new-alert-click="openManage('alerts')"
-        @settings-click="openSettings"
-        @unmute-click="houseStore.updateBehavior({ muted: false })"
-      />
+    <div v-if="currentView === 'main'" class="main-view" data-tauri-drag-region>
+      <!-- 2x2 Upper Grid:
+           Row 1: [B1: Ding All Square] | [Big Clock / Date / Ding • House + Actions]
+           Row 2: [Emergency Square]    | [Direct Ding Square] -->
+      <div class="upper-grid" data-tour="quick-grid" data-tauri-drag-region>
+        <div class="upper-grid__row1" data-tauri-drag-region>
+          <!-- B1: Ding All Square Glass Tile -->
+          <button
+            type="button"
+            class="quick-tile quick-tile--b1"
+            @click="houseStore.sendDingAll()"
+            title="Ding all online household devices"
+          >
+            <span class="quick-tile__icon">
+              <svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
+                <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+              </svg>
+            </span>
+            <span class="quick-tile__title">Ding All</span>
+            <span class="quick-tile__sub">
+              {{
+                Math.max(0, houseStore.peers.length - 1) === 0
+                  ? "No other devices"
+                  : `Ring ${houseStore.peers.length - 1} devices`
+              }}
+            </span>
+          </button>
 
-      <div class="member-list stagger-children" role="list" data-tauri-drag-region>
+          <!-- Top-Right 3 lines -->
+          <Header
+            :house-name="houseStore.houseName"
+            :house-id="houseStore.houseId"
+            :member-count="houseStore.peers.length"
+            :online-count="houseStore.onlinePeers.length"
+            :saved-houses="houseStore.savedHouses"
+            :muted="houseStore.muted"
+            @manage-click="openManage('members')"
+            @new-alert-click="openManage('alerts')"
+            @settings-click="openSettings"
+            @unmute-click="houseStore.updateBehavior({ muted: false })"
+            @switch-house="houseStore.switchHouse($event)"
+            @add-another-house="houseStore.prepareAddAnotherHouse()"
+            @forget-house="houseStore.forgetSavedHouse($event)"
+          />
+        </div>
+
+        <div class="upper-grid__row2">
+          <button
+            type="button"
+            class="quick-tile"
+            @click="houseStore.sendUrgentAll()"
+            title="Emergency household alarm"
+          >
+            <span class="quick-tile__icon quick-tile__icon--neutral">
+              <svg width="15" height="15" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+                <line x1="12" y1="9" x2="12" y2="13" />
+                <line x1="12" y1="17" x2="12.01" y2="17" />
+              </svg>
+            </span>
+            <span class="quick-tile__title">Emergency</span>
+            <span class="quick-tile__sub">House alarm</span>
+          </button>
+
+          <button
+            type="button"
+            class="quick-tile"
+            @click="houseStore.sendQuickPersonAlert()"
+            title="Direct ding your favorite household member (set in Settings)"
+          >
+            <span class="quick-tile__icon">
+              <svg width="15" height="15" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+                <circle cx="12" cy="7" r="4" />
+              </svg>
+            </span>
+            <span class="quick-tile__title">Direct Ding</span>
+            <span class="quick-tile__sub">
+              {{
+                houseStore.quickTargetPeer
+                  ? `To ${houseStore.quickTargetPeer.peerName}`
+                  : "Test self"
+              }}
+            </span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Emergency Stop Banner -->
+      <div v-if="houseStore.isUrgentPlaying" class="urgent-banner">
+        <span>Emergency alert ringing</span>
+        <button type="button" class="btn btn--danger btn--compact" @click="houseStore.stopUrgentPlayback()">
+          Stop Ring
+        </button>
+      </div>
+
+      <div class="member-list" role="list" data-tour="member-list" data-tauri-drag-region>
         <MemberCard
           v-for="peer in houseStore.peers"
           :key="peer.peerId"
           :peer="peer"
           :is-self="peer.peerId === houseStore.selfPeerId"
+          :role="houseStore.roleForPeer(peer.peerId)"
           :is-recording="Boolean(houseStore.isRecording[peer.peerId])"
           :recording-seconds="houseStore.recordingSeconds[peer.peerId] || 0"
           :custom-alerts="Object.values(houseStore.customAlerts)"
@@ -179,12 +270,16 @@ const currentView = computed(() => {
       v-if="currentView === 'manage'"
       :peers="houseStore.peers"
       :self-peer-id="houseStore.selfPeerId"
+      :self-role="houseStore.selfRole"
+      :owner-peer-id="houseStore.ownerPeerId"
+      :admin-peer-ids="houseStore.adminPeerIds"
       :volume="houseStore.volume"
       :custom-alerts="houseStore.customAlerts"
       :recent-alerts="houseStore.alertHistory"
       :initial-tab="manageInitialTab"
       @close="closeDrawer"
       @rename-peer="houseStore.renamePeer($event.id, $event.name)"
+      @toggle-admin="houseStore.togglePeerAdmin($event)"
       @remove-peer="houseStore.removePeer($event)"
       @refresh-peers="houseStore.refreshPeers()"
       @add-custom-alert="houseStore.addCustomAlert($event)"
@@ -206,12 +301,18 @@ const currentView = computed(() => {
       :is-dev-build="houseStore.isDevBuild"
       :house-name="houseStore.houseName"
       :house-id="houseStore.houseId"
+      :self-role="houseStore.selfRole"
+      :can-edit-house="houseStore.canEditHouse"
+      :saved-houses="houseStore.savedHouses"
+      :other-peers="houseStore.otherPeers"
+      :pinned-quick-peer-id="houseStore.pinnedQuickPeerId"
       :pin="houseStore.pin"
       :self-name="houseStore.selfName"
       :glass-blur="houseStore.glassBlur"
       :glass-darkness="houseStore.glassDarkness"
       :accent-color="houseStore.accentColor"
       :card-density="houseStore.cardDensity"
+      :glass-style="houseStore.glassStyle"
       @close="closeDrawer"
       @volume-change="houseStore.setVolume($event)"
       @pin-change="houseStore.changePin($event)"
@@ -219,11 +320,17 @@ const currentView = computed(() => {
       @house-name-change="houseStore.renameHouse($event)"
       @appearance-change="houseStore.updateAppearance($event)"
       @behavior-change="houseStore.updateBehavior($event)"
+      @set-pinned-quick-peer="houseStore.setPinnedQuickPeer($event)"
+      @switch-house="closeDrawer(); houseStore.switchHouse($event)"
+      @add-another-house="closeDrawer(); houseStore.prepareAddAnotherHouse()"
+      @forget-house="houseStore.forgetSavedHouse($event)"
+      @show-tutorial="houseStore.openTutorial()"
       @startup-change="houseStore.toggleLaunchOnStartup($event)"
       @allow-firewall="houseStore.allowFirewallAccess()"
       @test-sound="houseStore.testSound()"
       @refresh-peers="houseStore.refreshPeers()"
       @leave-house="handleLeaveHouse"
+      @quit-app="houseStore.quitWidget()"
     />
 
     <!-- Onboarding View -->
@@ -231,8 +338,16 @@ const currentView = computed(() => {
       v-if="currentView === 'onboarding'"
       :loading="houseStore.loading"
       :error-message="houseStore.error"
+      :saved-houses="houseStore.savedHouses"
       @create-house="handleCreateHouse"
       @join-house="handleJoinHouse"
+      @switch-house="houseStore.switchHouse($event)"
+    />
+
+    <!-- Skippable Tutorial Overlay -->
+    <TutorialOverlay
+      v-if="houseStore.showTutorial && houseStore.houseId"
+      @close="houseStore.completeTutorial()"
     />
 
     <!-- Floating Toast Pill -->

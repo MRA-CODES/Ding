@@ -51,6 +51,7 @@ import com.household.alert.R
 import com.household.alert.audio.AudioPlaybackManager
 import com.household.alert.protocol.CustomAlert
 import com.household.alert.protocol.HistoryAlert
+import com.household.alert.protocol.HouseRole
 import com.household.alert.ui.compose.LiquidGlassColors
 import com.household.alert.ui.compose.LiquidGlassPillButton
 import com.household.alert.ui.compose.LocalGlassStyle
@@ -64,6 +65,7 @@ fun ManageScreen(
     state: HouseUiState,
     initialTab: String = "alerts",
     onRenamePeer: (peerId: String, name: String) -> Unit,
+    onTogglePeerAdmin: (peerId: String) -> Unit,
     onRemovePeer: (peerId: String) -> Unit,
     onRefreshPeers: () -> Unit,
     onToggleRecordCustom: () -> Unit,
@@ -91,7 +93,7 @@ fun ManageScreen(
         modifier = modifier
             .fillMaxSize()
             .statusBarsPadding()
-            .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 84.dp)
+            .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 6.dp)
     ) {
         Text(
             text = "Alerts & House",
@@ -222,14 +224,48 @@ fun ManageScreen(
                                             fontWeight = FontWeight.SemiBold
                                         )
                                         Text(
-                                            text = "${peer.peerType.name} • ${if (peer.isOnline) "Online" else "Offline"}",
+                                            text = buildString {
+                                                if (peer.role != HouseRole.MEMBER) {
+                                                    append(peer.role.label)
+                                                    append(" • ")
+                                                }
+                                                append(peer.peerType.name)
+                                                append(" • ")
+                                                append(if (peer.isOnline) "Online" else "Offline")
+                                            },
                                             color = LiquidGlassColors.TextMuted,
                                             fontSize = 11.5.sp
                                         )
                                     }
                                 }
                                 if (!peer.isSelf) {
-                                    Row {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        if (state.selfRole == HouseRole.OWNER) {
+                                            val isAdmin = peer.role == HouseRole.ADMIN
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(999.dp))
+                                                    .background(
+                                                        if (isAdmin) style.accent.primary.copy(alpha = 0.28f)
+                                                        else Color(0x18FFFFFF)
+                                                    )
+                                                    .border(
+                                                        1.dp,
+                                                        if (isAdmin) style.accent.light.copy(alpha = 0.65f) else Color(0x28FFFFFF),
+                                                        RoundedCornerShape(999.dp)
+                                                    )
+                                                    .clickable { onTogglePeerAdmin(peer.peerId) }
+                                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                            ) {
+                                                Text(
+                                                    text = if (isAdmin) "Admin" else "+ Admin",
+                                                    color = if (isAdmin) style.accent.light else LiquidGlassColors.TextSecondary,
+                                                    fontSize = 10.5.sp,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                            }
+                                            Spacer(Modifier.width(4.dp))
+                                        }
                                         IconButton(onClick = {
                                             editingPeerId = peer.peerId
                                             editName = peer.peerName

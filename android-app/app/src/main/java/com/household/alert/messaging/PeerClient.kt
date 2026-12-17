@@ -15,6 +15,11 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -27,10 +32,37 @@ class PeerClient(private val httpServer: HttpServer) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(6, TimeUnit.SECONDS)
-        .writeTimeout(6, TimeUnit.SECONDS)
+        .connectTimeout(1200, TimeUnit.MILLISECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .writeTimeout(4, TimeUnit.SECONDS)
         .build()
+
+    companion object {
+        fun friendlyError(err: Throwable?, deviceName: String? = null): String {
+            val label = deviceName?.takeIf { it.isNotBlank() }
+            if (err == null) {
+                return if (label != null) "$label is offline" else "Device offline"
+            }
+            val msg = err.message.orEmpty()
+            val isNetworkDown = err is ConnectException ||
+                err is SocketTimeoutException ||
+                err is NoRouteToHostException ||
+                err is UnknownHostException ||
+                (err is IOException && msg.contains("failed to connect", ignoreCase = true)) ||
+                msg.contains("failed to connect", ignoreCase = true) ||
+                msg.contains("ECONNREFUSED", ignoreCase = true) ||
+                msg.contains("EHOSTUNREACH", ignoreCase = true) ||
+                msg.contains("ENETUNREACH", ignoreCase = true) ||
+                msg.contains("timed out", ignoreCase = true) ||
+                msg.contains("Peer IP address unknown", ignoreCase = true)
+
+            return if (isNetworkDown) {
+                if (label != null) "$label is offline" else "Device offline"
+            } else {
+                msg.ifBlank { if (label != null) "$label is offline" else "Device offline" }
+            }
+        }
+    }
 
     suspend fun handshake(
         target: DiscoveredPeer,
@@ -81,10 +113,56 @@ class PeerClient(private val httpServer: HttpServer) {
             senderId = senderId,
             senderName = senderName,
             houseId = houseId,
+            urgent = false,
+            durationMs = 0,
             timestamp = Instant.now().toString(),
             nonce = UUID.randomUUID().toString()
         )
         return dispatchMessage(targetPeerId, targetAddr, targetPort, msg)
+    }
+
+    suspend fun sendUrgentAlert(
+        targetPeerId: String,
+        targetAddr: String,
+        targetPort: Int,
+        senderId: String,
+        senderName: String,
+        houseId: String? = null
+    ): Result<Unit> {
+        val msg = WsMessage.Alert(
+            alertId = "urgent_10s",
+            alertName = "Emergency",
+            audioData = ByteArray(0),
+            format = AudioFormat.WAV,
+            senderId = senderId,
+            senderName = senderName,
+            houseId = houseId,
+            urgent = true,
+            durationMs = 10_000,
+            timestamp = Instant.now().toString(),
+            nonce = UUID.randomUUID().toString()
+        )
+        return dispatchMessage(targetPeerId, targetAddr, targetPort, msg)
+    }
+
+    suspend fun sendHouseSync(
+        targetAddr: String,
+        targetPort: Int,
+        sync: WsMessage.HouseSync
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (targetAddr.isBlank()) return@withContext Result.failure(ConnectException("Device offline"))
+        runCatching {
+            val payload = json.encodeToString(WsMessage.HouseSync.serializer(), sync)
+            val request = Request.Builder()
+                .url("http://$targetAddr:$targetPort/house-update")
+                .post(payload.toRequestBody(jsonMediaType))
+                .build()
+            client.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    error("HTTP ${resp.code}")
+                }
+            }
+        }
     }
 
     suspend fun sendCustomAlert(
@@ -144,7 +222,7 @@ class PeerClient(private val httpServer: HttpServer) {
             return@withContext Result.success(Unit)
         }
         if (targetAddr.isBlank()) {
-            return@withContext Result.failure(IllegalStateException("Peer IP address unknown"))
+            return@withContext Result.failure(ConnectException("Device offline"))
         }
         runCatching {
             val payload = json.encodeToString(WsMessage.serializer(), msg)
@@ -154,9 +232,11 @@ class PeerClient(private val httpServer: HttpServer) {
                 .build()
             client.newCall(request).execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    error("Failed to deliver alert: HTTP ${resp.code}")
+                    error("Device unreachable (HTTP ${resp.code})")
                 }
             }
+        }.recoverCatching { err ->
+            throw IllegalStateException(friendlyError(err), err)
         }
     }
 }

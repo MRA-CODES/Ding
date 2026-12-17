@@ -59,7 +59,8 @@ fun OnboardingScreen(
     state: HouseUiState,
     onRescan: () -> Unit,
     onCreateHouse: (houseName: String, pin: String, deviceName: String) -> Unit,
-    onJoinHouse: (pin: String, deviceName: String) -> Unit
+    onJoinHouse: (pin: String, deviceName: String, preferredHouseId: String?) -> Unit,
+    onSwitchSavedHouse: (houseId: String) -> Unit = {}
 ) {
     val style = LocalGlassStyle.current
     var mode by remember { mutableStateOf("create") }
@@ -67,10 +68,21 @@ fun OnboardingScreen(
     var pin by remember { mutableStateOf("") }
     var deviceName by remember { mutableStateOf(state.selfName.ifBlank { "My Phone" }) }
     var showPin by remember { mutableStateOf(false) }
+    var selectedHouseId by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(state.discoveredPeers.size) {
-        if (state.discoveredPeers.isNotEmpty()) {
+    val discoveredHouses = remember(state.discoveredPeers) {
+        state.discoveredPeers.groupBy { it.houseId }.entries.map { (hId, peers) ->
+            val houseTitle = peers.firstOrNull { it.houseName.isNotBlank() }?.houseName ?: "Unnamed House"
+            Triple(hId, houseTitle, peers)
+        }
+    }
+
+    LaunchedEffect(discoveredHouses.size) {
+        if (discoveredHouses.isNotEmpty()) {
             mode = "join"
+        }
+        if (selectedHouseId != null && discoveredHouses.none { it.first == selectedHouseId }) {
+            selectedHouseId = null
         }
     }
 
@@ -165,6 +177,43 @@ fun OnboardingScreen(
 
             Spacer(Modifier.height(16.dp))
 
+            if (state.savedHouses.isNotEmpty()) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .liquidGlassSurface(cornerRadius = 18.dp, strong = true)
+                        .padding(14.dp)
+                ) {
+                    Text(
+                        text = "SAVED HOUSES (${state.savedHouses.size}/3)",
+                        color = LiquidGlassColors.TextMuted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    state.savedHouses.forEach { profile ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color(0x16FFFFFF))
+                                .border(1.dp, Color(0x28FFFFFF), RoundedCornerShape(14.dp))
+                                .clickable { onSwitchSavedHouse(profile.house.houseId) }
+                                .padding(horizontal = 12.dp, vertical = 9.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(profile.house.houseName, color = Color.White, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                                Text("${profile.knownPeers.size + 1} members • Tap to switch", color = LiquidGlassColors.TextMuted, fontSize = 11.sp)
+                            }
+                            Text("Switch", color = style.accent.light, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+            }
+
             // Clean Wi-Fi Status Card
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -241,42 +290,59 @@ fun OnboardingScreen(
                         fontWeight = FontWeight.Bold,
                         letterSpacing = 0.8.sp
                     )
-                    if (state.discoveredPeers.isEmpty()) {
+                    if (discoveredHouses.isEmpty()) {
                         Text(
                             text = "No houses detected yet. Tap Scan above or switch to Create New.",
                             color = LiquidGlassColors.TextSecondary,
                             fontSize = 12.5.sp
                         )
                     } else {
-                        state.discoveredPeers.forEach { peer ->
+                        if (discoveredHouses.size > 1) {
+                            Text(
+                                text = "Tap a house to target it, or enter PIN to match automatically.",
+                                color = LiquidGlassColors.TextMuted,
+                                fontSize = 11.sp
+                            )
+                        }
+                        discoveredHouses.forEach { (hId, hName, peers) ->
+                            val isSelected = selectedHouseId == hId || (discoveredHouses.size == 1 && selectedHouseId == null)
+                            val peerSummary = peers.joinToString(", ") { it.peerName }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(14.dp))
-                                    .background(Color(0x14FFFFFF))
-                                    .border(1.dp, Color(0x22FFFFFF), RoundedCornerShape(14.dp))
+                                    .background(if (isSelected) style.accent.primary.copy(alpha = 0.22f) else Color(0x14FFFFFF))
+                                    .border(
+                                        width = if (isSelected) 1.3.dp else 1.dp,
+                                        color = if (isSelected) style.accent.light else Color(0x22FFFFFF),
+                                        shape = RoundedCornerShape(14.dp)
+                                    )
+                                    .clickable {
+                                        selectedHouseId = if (selectedHouseId == hId) null else hId
+                                    }
                                     .padding(horizontal = 12.dp, vertical = 10.dp)
                             ) {
-                                Column {
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = peer.peerName,
+                                        text = hName,
                                         color = LiquidGlassColors.TextPrimary,
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.SemiBold
                                     )
                                     Text(
-                                        text = "${peer.houseName} • ${peer.peerType.name.lowercase()}",
+                                        text = "${peers.size} device(s): $peerSummary",
                                         color = LiquidGlassColors.TextMuted,
                                         fontSize = 11.5.sp
                                     )
                                 }
+                                Spacer(Modifier.width(8.dp))
                                 Box(
                                     modifier = Modifier
-                                        .size(9.dp)
+                                        .size(10.dp)
                                         .clip(CircleShape)
-                                        .background(LiquidGlassColors.AccentGreen)
+                                        .background(if (isSelected) style.accent.light else LiquidGlassColors.AccentGreen)
                                 )
                             }
                         }
@@ -383,7 +449,7 @@ fun OnboardingScreen(
                         if (mode == "create") {
                             onCreateHouse(houseName, pin, deviceName)
                         } else {
-                            onJoinHouse(pin, deviceName)
+                            onJoinHouse(pin, deviceName, selectedHouseId)
                         }
                     },
                     modifier = Modifier.fillMaxWidth()

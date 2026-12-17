@@ -28,6 +28,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.household.alert.protocol.CustomAlert
+import com.household.alert.protocol.HouseRole
 import com.household.alert.protocol.PeerType
 import com.household.alert.ui.compose.LiquidGlassColors
 import com.household.alert.ui.compose.LocalGlassStyle
@@ -109,6 +110,10 @@ fun MemberCard(
                 }
                 Text(
                     text = buildString {
+                        if (peer.role != HouseRole.MEMBER) {
+                            append(peer.role.label)
+                            append(" • ")
+                        }
                         append(if (peer.peerType == PeerType.WINDOWS) "Windows PC" else "Android")
                         append(" • ")
                         append(if (peer.isOnline) "Online" else "Offline")

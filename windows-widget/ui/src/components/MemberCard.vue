@@ -23,6 +23,7 @@ interface CustomAlert {
 interface Props {
   peer: Peer
   isSelf: boolean
+  role?: "owner" | "admin" | "member"
   isRecording?: boolean
   recordingSeconds?: number
   customAlerts: CustomAlert[]
@@ -37,6 +38,7 @@ interface Emits {
 }
 
 const props = withDefaults(defineProps<Props>(), {
+  role: "member",
   isRecording: false,
   recordingSeconds: 0
 })
@@ -44,7 +46,7 @@ const emit = defineEmits<Emits>()
 
 const showDropdown = ref(false)
 const splitRef = ref<HTMLElement | null>(null)
-const localPressActive = ref(false)
+const sendPulse = ref(false)
 
 const formattedRecTime = computed(() => {
   const s = props.recordingSeconds ?? 0
@@ -53,27 +55,17 @@ const formattedRecTime = computed(() => {
   return `${mins}:${rem.toString().padStart(2, "0")}`
 })
 
-function handleMicClick() {
-  if (localPressActive.value) return
-  localPressActive.value = true
-  window.addEventListener("mouseup", handleGlobalMicRelease, { once: true })
-  emit("micClick", props.peer.peerId)
-}
-
-function handleGlobalMicRelease() {
-  if (!localPressActive.value) return
-  localPressActive.value = false
-  emit("micStop", props.peer.peerId)
-}
-
-function handleMicStop() {
-  if (!localPressActive.value) return
-  localPressActive.value = false
-  window.removeEventListener("mouseup", handleGlobalMicRelease)
-  emit("micStop", props.peer.peerId)
+function handleMicToggle() {
+  if (props.isRecording) {
+    emit("micStop", props.peer.peerId)
+  } else {
+    emit("micClick", props.peer.peerId)
+  }
 }
 
 function handleAlertClick() {
+  sendPulse.value = true
+  setTimeout(() => { sendPulse.value = false }, 180)
   emit("alertClick", props.peer.peerId)
 }
 
@@ -100,12 +92,11 @@ onMounted(() => {
 
 onUnmounted(() => {
   document.removeEventListener("click", handleClickOutside)
-  window.removeEventListener("mouseup", handleGlobalMicRelease)
 })
 </script>
 
 <template>
-  <div class="member-card animate-scale-in-spring" :class="{ 'member-card--dropdown-open': showDropdown }">
+  <div class="member-card" :class="{ 'member-card--dropdown-open': showDropdown }">
     <div class="member-card__left">
       <div
         class="member-card__status"
@@ -115,21 +106,21 @@ onUnmounted(() => {
       <span class="member-card__name">
         {{ props.peer.peerName }}
         <span v-if="props.isSelf" class="self-badge">You</span>
+        <span v-else-if="props.role !== 'member'" class="role-badge">{{ props.role }}</span>
       </span>
     </div>
 
     <div class="member-card__center">
-      <span v-if="props.isRecording || localPressActive" class="rec-timer-pill">
+      <span v-if="props.isRecording" class="rec-timer-pill">
         {{ formattedRecTime }}
       </span>
       <button
+        type="button"
         class="btn-mic"
-        :class="{ 'btn-mic--recording': props.isRecording || localPressActive }"
-        @mousedown.prevent="handleMicClick"
-        @touchstart.prevent="handleMicClick"
-        @touchend.prevent="handleMicStop"
-        :aria-label="props.isSelf ? 'Hold to test voice recording' : 'Record voice message'"
-        :title="props.isSelf ? 'Hold to test voice' : 'Hold to record voice'"
+        :class="{ 'btn-mic--recording': props.isRecording }"
+        @click.stop="handleMicToggle"
+        :aria-label="props.isRecording ? 'Stop and send voice note' : (props.isSelf ? 'Click to test voice recording' : 'Click to record voice message')"
+        :title="props.isRecording ? 'Click again to stop & send' : (props.isSelf ? 'Click to record test voice (click again to send)' : 'Click to record voice (click again to send)')"
       >
         <svg viewBox="0 0 24 24">
           <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z" />
@@ -140,7 +131,7 @@ onUnmounted(() => {
     </div>
 
     <div class="member-card__right">
-      <div ref="splitRef" class="btn-split">
+      <div ref="splitRef" class="btn-split" :class="{ 'btn-split--pulsed': sendPulse }">
         <button
           class="btn-split__main"
           @click="handleAlertClick"
@@ -216,6 +207,24 @@ onUnmounted(() => {
   font-weight: 700;
   text-transform: uppercase;
   vertical-align: middle;
+}
+
+.role-badge {
+  display: inline-block;
+  margin-left: 5px;
+  background: rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-size: 9px;
+  font-weight: 600;
+  text-transform: uppercase;
+  vertical-align: middle;
+}
+
+.btn-split--pulsed {
+  transform: scale(0.95);
 }
 
 .btn-split {

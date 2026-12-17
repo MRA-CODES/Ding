@@ -31,6 +31,10 @@ pub enum DiscoveryMessage {
         api_port: u16,
         ws_port: u16,
         member_count: usize,
+        #[serde(default)]
+        owner_peer_id: Option<Uuid>,
+        #[serde(default)]
+        admin_peer_ids: Vec<Uuid>,
         timestamp: DateTime<Utc>,
     },
     Heartbeat {
@@ -125,6 +129,10 @@ pub struct HandshakeResponse {
     pub success: bool,
     pub session_token: Option<String>,
     pub house_name: Option<String>,
+    #[serde(default)]
+    pub owner_peer_id: Option<Uuid>,
+    #[serde(default)]
+    pub admin_peer_ids: Vec<Uuid>,
     pub members: Vec<PeerInfo>,
     pub custom_alerts: HashMap<String, CustomAlert>,
     pub error: Option<String>,
@@ -180,6 +188,10 @@ pub enum WsMessage {
         sender_name: String,
         #[serde(default)]
         house_id: Option<Uuid>,
+        #[serde(default)]
+        urgent: bool,
+        #[serde(default)]
+        duration_ms: u32,
         timestamp: DateTime<Utc>,
         nonce: String,
     },
@@ -203,6 +215,21 @@ pub enum WsMessage {
 
     // Settings sync
     SettingsUpdated { key: String, value: serde_json::Value },
+
+    // House governance / rename / PIN sync
+    HouseSync {
+        house_id: Uuid,
+        house_name: String,
+        owner_peer_id: Uuid,
+        #[serde(default)]
+        admin_peer_ids: Vec<Uuid>,
+        #[serde(default)]
+        pin_hash: Option<String>,
+        #[serde(default)]
+        plain_pin: Option<String>,
+        sender_id: Uuid,
+        timestamp: DateTime<Utc>,
+    },
 }
 
 impl WsMessage {
@@ -217,6 +244,7 @@ impl WsMessage {
             WsMessage::Pong { .. } => "pong",
             WsMessage::Ack { .. } => "ack",
             WsMessage::SettingsUpdated { .. } => "settings_updated",
+            WsMessage::HouseSync { .. } => "house_sync",
         }
     }
 
@@ -264,14 +292,53 @@ pub struct AudioChunk {
 // Configuration Types
 // ============================================================================
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum HouseRole {
+    Owner,
+    Admin,
+    Member,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HouseConfig {
     pub house_id: Uuid,
     pub house_name: String,
     pub pin_hash: String,
     pub pin_salt: Vec<u8>,
+    #[serde(default)]
+    pub owner_peer_id: Option<Uuid>,
+    #[serde(default)]
+    pub admin_peer_ids: Vec<Uuid>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl HouseConfig {
+    pub fn role_for(&self, peer_id: &Uuid) -> HouseRole {
+        match self.owner_peer_id {
+            None => HouseRole::Owner, // Legacy house backward-compat
+            Some(owner) if owner == *peer_id => HouseRole::Owner,
+            Some(_) if self.admin_peer_ids.contains(peer_id) => HouseRole::Admin,
+            _ => HouseRole::Member,
+        }
+    }
+
+    pub fn can_edit(&self, peer_id: &Uuid) -> bool {
+        matches!(self.role_for(peer_id), HouseRole::Owner | HouseRole::Admin)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedHouseProfile {
+    pub house: HouseConfig,
+    #[serde(default)]
+    pub plain_pin: String,
+    #[serde(default)]
+    pub known_peers: HashMap<Uuid, PeerConfig>,
+    #[serde(default)]
+    pub custom_alerts: HashMap<String, CustomAlert>,
+    pub last_used_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -292,12 +359,17 @@ pub struct AppConfig {
     pub known_peers: HashMap<Uuid, PeerConfig>,
     pub custom_alerts: HashMap<String, CustomAlert>,
     pub settings: UserSettings,
+    #[serde(default)]
+    pub saved_houses: Vec<SavedHouseProfile>,
+    #[serde(default)]
+    pub peer_ding_counts: HashMap<Uuid, u32>,
 }
 
 fn default_glass_blur() -> u32 { 20 }
 fn default_glass_darkness() -> f32 { 0.58 }
 fn default_accent_color() -> String { "blue".to_string() }
 fn default_card_density() -> String { "comfort".to_string() }
+fn default_glass_style() -> String { "frosted".to_string() }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserSettings {
@@ -315,10 +387,16 @@ pub struct UserSettings {
     pub accent_color: String, // "blue" | "emerald" | "amber" | "violet"
     #[serde(default = "default_card_density")]
     pub card_density: String, // "compact" | "comfort"
+    #[serde(default = "default_glass_style")]
+    pub glass_style: String, // "frosted" | "clear_glow"
     #[serde(default)]
     pub always_on_top: bool,
     #[serde(default)]
     pub muted: bool,
+    #[serde(default)]
+    pub pinned_quick_peer_id: Option<Uuid>,
+    #[serde(default)]
+    pub tutorial_completed: bool,
 }
 
 impl Default for UserSettings {
@@ -334,8 +412,11 @@ impl Default for UserSettings {
             glass_darkness: default_glass_darkness(),
             accent_color: default_accent_color(),
             card_density: default_card_density(),
+            glass_style: default_glass_style(),
             always_on_top: false,
             muted: false,
+            pinned_quick_peer_id: None,
+            tutorial_completed: false,
         }
     }
 }
@@ -367,6 +448,8 @@ impl Default for AppConfig {
             known_peers: HashMap::new(),
             custom_alerts: HashMap::new(),
             settings: UserSettings::default(),
+            saved_houses: Vec::new(),
+            peer_ding_counts: HashMap::new(),
         }
     }
 }

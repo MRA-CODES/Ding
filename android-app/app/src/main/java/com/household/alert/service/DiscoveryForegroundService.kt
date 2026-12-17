@@ -31,6 +31,7 @@ class DiscoveryForegroundService : Service() {
         const val CHANNEL_SERVICE_ID = "ding_p2p_service"
         const val CHANNEL_ALERT_ID = "ding_incoming_alerts"
         const val SERVICE_NOTIFICATION_ID = 1001
+        const val ACTION_STOP_URGENT = "com.household.alert.ACTION_STOP_URGENT"
 
         fun start(context: Context) {
             val intent = Intent(context, DiscoveryForegroundService::class.java)
@@ -49,15 +50,34 @@ class DiscoveryForegroundService : Service() {
                 tapIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            val notification = NotificationCompat.Builder(context, CHANNEL_ALERT_ID)
+            val isUrgent = alert.type == "urgent"
+            val builder = NotificationCompat.Builder(context, CHANNEL_ALERT_ID)
                 .setSmallIcon(R.drawable.ic_ding_notification)
                 .setContentTitle("${alert.senderName} • ${alert.label}")
-                .setContentText(if (alert.type == "voice") "Voice alert played" else "Sound alert played")
+                .setContentText(
+                    when (alert.type) {
+                        "urgent" -> "Emergency household ring"
+                        "voice" -> "Voice alert played"
+                        else -> "Sound alert played"
+                    }
+                )
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setAutoCancel(true)
                 .setContentIntent(pendingIntent)
-                .build()
-            nm.notify(alert.id.hashCode(), notification)
+
+            if (isUrgent) {
+                val stopIntent = Intent(context, DiscoveryForegroundService::class.java).apply {
+                    action = ACTION_STOP_URGENT
+                }
+                val stopPending = PendingIntent.getService(
+                    context,
+                    9009,
+                    stopIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                builder.addAction(0, "Stop Ring", stopPending)
+            }
+            nm.notify(alert.id.hashCode(), builder.build())
         }
 
         fun ensureChannels(context: Context) {
@@ -116,7 +136,11 @@ class DiscoveryForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        (application as DingApplication).ensureNetworkingStarted()
+        val app = application as DingApplication
+        if (intent?.action == ACTION_STOP_URGENT) {
+            app.audioPlayback.stopUrgentPlayback()
+        }
+        app.ensureNetworkingStarted()
         return START_STICKY
     }
 

@@ -1,27 +1,32 @@
 <script setup lang="ts">
-import { ref, onMounted } from "vue"
+import { ref, computed, onMounted } from "vue"
 import { invoke } from "@tauri-apps/api/core"
+import type { SavedHouseProfile } from "@/stores/house"
 
 interface DiscoveredDevice {
   peerId: string
   peerName: string
   peerType: string
+  houseId: string
   houseName?: string
 }
 
 interface Props {
   loading?: boolean
   errorMessage?: string | null
+  savedHouses?: SavedHouseProfile[]
 }
 
 interface Emits {
   createHouse: [{ name: string; pin: string; deviceName: string }]
-  joinHouse: [{ pin: string; deviceName: string }]
+  joinHouse: [{ pin: string; deviceName: string; preferredHouseId?: string | null }]
+  switchHouse: [houseId: string]
 }
 
 const props = withDefaults(defineProps<Props>(), {
   loading: false,
-  errorMessage: null
+  errorMessage: null,
+  savedHouses: () => []
 })
 const emit = defineEmits<Emits>()
 
@@ -34,12 +39,30 @@ const deviceName = ref("")
 const showPin = ref(false)
 const localError = ref<string | null>(null)
 const discoveredDevices = ref<DiscoveredDevice[]>([])
+const selectedHouseId = ref<string | null>(null)
+
+const discoveredHouses = computed(() => {
+  const groups = new Map<string, { houseId: string; houseName: string; peers: DiscoveredDevice[] }>()
+  for (const dev of discoveredDevices.value) {
+    const hId = dev.houseId || "default"
+    if (!groups.has(hId)) {
+      groups.set(hId, {
+        houseId: hId,
+        houseName: dev.houseName || "Household",
+        peers: []
+      })
+    }
+    groups.get(hId)!.peers.push(dev)
+  }
+  return Array.from(groups.values())
+})
 
 function normalizeDiscovered(raw: any): DiscoveredDevice {
   return {
     peerId: raw.peerId ?? raw.peer_id ?? "",
     peerName: raw.peerName ?? raw.peer_name ?? "Household Device",
     peerType: raw.peerType ?? raw.peer_type ?? "unknown",
+    houseId: raw.houseId ?? raw.house_id ?? "",
     houseName: raw.houseName ?? raw.house_name
   }
 }
@@ -113,7 +136,8 @@ function handleJoin() {
 
   emit("joinHouse", {
     pin: cleanPin,
-    deviceName: trimmedDevice
+    deviceName: trimmedDevice,
+    preferredHouseId: selectedHouseId.value
   })
 }
 
@@ -140,6 +164,21 @@ onMounted(() => {
       >
         {{ step === "create" ? "Join Existing" : "Create New" }}
       </button>
+    </div>
+
+    <div v-if="props.savedHouses.length > 0" class="onboarding__saved-strip">
+      <span class="form-label" style="margin-bottom: 4px; display: block;">Saved Houses ({{ props.savedHouses.length }}/3)</span>
+      <div class="quick-chip-row">
+        <button
+          v-for="h in props.savedHouses"
+          :key="h.houseId"
+          type="button"
+          class="btn btn--compact"
+          @click="emit('switchHouse', h.houseId)"
+        >
+          {{ h.houseName }}
+        </button>
+      </div>
     </div>
 
     <!-- Scan Step -->
@@ -262,14 +301,24 @@ onMounted(() => {
         </p>
       </div>
 
-      <div v-if="discoveredDevices.length > 0" class="onboarding__devices">
-        <div v-for="device in discoveredDevices" :key="device.peerId" class="device-item">
+      <div v-if="discoveredHouses.length > 0" class="onboarding__devices">
+        <div
+          v-for="h in discoveredHouses"
+          :key="h.houseId"
+          class="device-item"
+          :class="{ 'device-item--selected': selectedHouseId === h.houseId || (discoveredHouses.length === 1 && !selectedHouseId) }"
+          style="cursor: pointer;"
+          @click="selectedHouseId = selectedHouseId === h.houseId ? null : h.houseId"
+        >
           <div class="device-item__info">
-            <span class="device-item__name">{{ device.peerName }}</span>
-            <span class="device-item__type">{{ device.houseName ? `${device.houseName} • ` : "" }}{{ device.peerType }}</span>
+            <span class="device-item__name">{{ h.houseName }}</span>
+            <span class="device-item__type">{{ h.peers.length }} device{{ h.peers.length !== 1 ? "s" : "" }}: {{ h.peers.map(p => p.peerName).join(", ") }}</span>
           </div>
           <span class="member-card__status member-card__status--online"></span>
         </div>
+        <button type="button" class="btn btn--compact" @click="scanWifi" style="margin-top: 4px; width: 100%;">
+          Rescan Network
+        </button>
       </div>
       <div v-else class="onboarding__rescan">
         <button type="button" class="btn" @click="scanWifi">Rescan Network</button>
